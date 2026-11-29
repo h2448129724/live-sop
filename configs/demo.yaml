@@ -1,0 +1,37 @@
+# 演示工位：一路合成画面 + Mock 引擎，不需要任何摄像头或视频文件。
+#   python main.py configs/demo.yaml
+# 这台机器上要接真摄像头：在同目录建 demo.local.yaml（不进仓库）覆盖 source，例如
+#   channels: {main: {source: "rtsp://user:pass@192.168.1.64:554/Streaming/Channels/102"}}
+title: SOP 演示工位
+view: workbench          # board 看板 / workbench 工程调试 / grid 2×2 分屏
+display_fps: 30
+
+channels:
+  main:
+    label: 1 号工位
+    source: "synthetic:"
+    # 调试栏下拉里的候选（也可以在下拉框里直接输入别的写法）
+    sources: ["file:samples/demo.mp4", "usb:0"]
+    stall_s: 5
+    reconnect: {initial_s: 1, max_s: 30}
+
+engine:
+  kind: mock
+  params:
+    auto: true           # 手在当前步骤的 ROI 里停够 dwell_s 秒就判 PASS
+    dwell_s: 1.2
+    fallback_s: 3        # 没有 ROI 的步骤多少秒后自动通过
+
+sop:
+  cycle_timeout_s: 120
+  steps:
+    - {name: pick,   label: 取件,   timeout_s: 20, roi: [0.06, 0.24, 0.30, 0.60]}
+    - {name: place,  label: 放置,   timeout_s: 20, roi: [0.38, 0.22, 0.62, 0.62]}
+    - {name: fasten, label: 打螺丝, timeout_s: 20, roi: [0.70, 0.20, 0.94, 0.54]}
+    - {name: label,  label: 贴标,   timeout_s: 20, roi: [0.70, 0.62, 0.94, 0.90]}
+    - {name: check,  label: 自检,   timeout_s: 20, roi: [0.38, 0.68, 0.62, 0.92]}
+
+alarms:
+  max_entries: 200
+  throttle_s: 10
+  directory: alarms      # 相对 data/：抓拍在 data/alarms/snapshots/，处理记录在 data/alarms/alarms.jsonl

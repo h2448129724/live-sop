@@ -1,0 +1,26 @@
+# 2×2 分屏演示：四路合成画面（各自错开节奏），每路一套 SOP 状态机。
+#   python main.py configs/demo-grid.yaml
+title: SOP 演示 · 四工位
+view: grid
+display_fps: 25
+
+channels:
+  s1: {label: 1 号工位, source: "synthetic:seed=0"}
+  s2: {label: 2 号工位, source: "synthetic:seed=1"}
+  s3: {label: 3 号工位, source: "synthetic:seed=2"}
+  s4: {label: 4 号工位, source: "synthetic:seed=3"}
+
+engine:
+  kind: mock
+  params: {auto: true, dwell_s: 1.2, fallback_s: 3}
+
+sop:
+  cycle_timeout_s: 120
+  steps:
+    - {name: pick,   label: 取件,   timeout_s: 20, roi: [0.06, 0.24, 0.30, 0.60]}
+    - {name: place,  label: 放置,   timeout_s: 20, roi: [0.38, 0.22, 0.62, 0.62]}
+    - {name: fasten, label: 打螺丝, timeout_s: 20, roi: [0.70, 0.20, 0.94, 0.54]}
+    - {name: label,  label: 贴标,   timeout_s: 20, roi: [0.70, 0.62, 0.94, 0.90]}
+    - {name: check,  label: 自检,   timeout_s: 20, roi: [0.38, 0.68, 0.62, 0.92]}
+
+alarms: {max_entries: 200, throttle_s: 10, directory: alarms}

@@ -1,0 +1,227 @@
+"""宿主：一个工位的全部通道 + 告警簿；给界面一份纯数据的视图（``view``）和最新帧 / 结果，接收操作员的指令。
+
+界面只渲染这里给的东西：文字、色调、计数都在这里算好。``subscribe`` 的回调在工作线程里被调用，必须不阻塞
+（界面把它转回界面线程再来读 ``view``）。
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from .alarms import AlarmBook
+from .channel import LiveChannel
+from .config import LiveConfig
+from .engine import EngineResult
+from .reader import StreamState
+from .sources import FramePacket, describe_source
+
+logger = logging.getLogger('livesop.host')
+
+STREAM_TONE = {
+    StreamState.CONNECTED: 'ok',
+    StreamState.CONNECTING: 'accent',
+    StreamState.RECONNECTING: 'ng',
+    StreamState.STOPPED: 'neutral',
+}
+
+
+def _seconds(value: float | None) -> str:
+    return '' if value is None else f'{value:.1f} s'
+
+
+class LiveHost:
+    def __init__(self, config: LiveConfig, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self.config = config
+        self._clock = clock
+        self._listeners: list[Callable[[], None]] = []
+        self._lock = threading.Lock()
+        self.alarms = AlarmBook(
+            config.alarms.directory,
+            max_entries=config.alarms.max_entries,
+            throttle_s=config.alarms.throttle_s,
+            clock=clock,
+            on_change=self._changed,
+        )
+        self.channels: dict[str, LiveChannel] = {
+            channel.name: LiveChannel(
+                channel,
+                steps=config.steps,
+                cycle_timeout_s=config.cycle_timeout_s,
+                engine=config.engine,
+                base_dir=config.base_dir,
+                alarms=self.alarms,
+                on_change=self._changed,
+                clock=clock,
+            )
+            for channel in config.channels
+        }
+        self._started = False
+
+    # ------------------------------------------------------------------ 生命周期
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        for channel in self.channels.values():
+            channel.start()
+        logger.info('工位 %s 已启动（%d 路）', self.config.title, len(self.channels))
+
+    def shutdown(self, timeout_s: float = 5.0) -> bool:
+        """停下所有通道（总共最多 ``timeout_s`` 秒）；都按时停下返回 ``True``。可重复调用。"""
+
+        if not self._started:
+            return True
+        self._started = False
+        deadline = self._clock() + timeout_s
+        stopped = True
+        for channel in self.channels.values():
+            stopped = channel.stop(max(0.5, deadline - self._clock())) and stopped
+        self.alarms.close(max(0.5, deadline - self._clock()))
+        logger.info('工位 %s 已停止%s', self.config.title, '' if stopped else '（有线程没按时退出）')
+        return stopped
+
+    # ------------------------------------------------------------------ 订阅
+
+    def subscribe(self, callback: Callable[[], None]) -> Callable[[], None]:
+        with self._lock:
+            self._listeners.append(callback)
+
+        def unsubscribe() -> None:
+            with self._lock:
+                if callback in self._listeners:
+                    self._listeners.remove(callback)
+
+        return unsubscribe
+
+    def _changed(self) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for callback in listeners:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001
+                logger.exception('变化通知出错')
+
+    # ------------------------------------------------------------------ 数据
+
+    def frame(self, channel: str) -> tuple[int, FramePacket] | None:
+        return self.channels[channel].frames.latest()
+
+    def result(self, channel: str) -> tuple[int, EngineResult] | None:
+        return self.channels[channel].results.latest()
+
+    def view(self) -> dict[str, Any]:
+        return {
+            'title': self.config.title,
+            'view': self.config.view,
+            'channels': [self.channel_view(name) for name in self.channels],
+            'alarms': {'version': self.alarms.version, 'counts': self.alarms.counts()},
+        }
+
+    def channel_view(self, name: str) -> dict[str, Any]:
+        channel = self.channels[name]
+        status = channel.status()
+        stream = status.stream
+        latest = channel.results.latest()
+        result = latest[1] if latest else None
+        sop = result.sop if result else None
+        steps = []
+        if sop is not None:
+            for index, step in enumerate(sop.steps):
+                steps.append(
+                    {
+                        'name': step.name,
+                        'label': step.label,
+                        'state': step.state.value,
+                        'text': step.text,
+                        'tone': step.tone,
+                        'elapsed': step.elapsed_s,
+                        'elapsed_text': (
+                            f'{step.elapsed_s:.1f} / {step.timeout_s:g} s'
+                            if step.state.value == 'running' and step.elapsed_s is not None and step.timeout_s
+                            else _seconds(step.elapsed_s)
+                        ),
+                        'timeout': step.timeout_s,
+                        'progress': (
+                            min(1.0, step.elapsed_s / step.timeout_s)
+                            if step.state.value == 'running' and step.elapsed_s is not None and step.timeout_s
+                            else None
+                        ),
+                        'reason': step.reason,
+                        'current': index == sop.current,
+                    }
+                )
+        last = sop.last_cycle if sop else None
+        current = sop.steps[sop.current] if sop and sop.current is not None else None
+        if sop is None:
+            cycle_text, cycle_tone = '等待开始', 'neutral'
+        elif sop.halted:
+            cycle_text, cycle_tone = (
+                f'停在「{current.label}」，等待放行或复位',
+                'ng' if current.state.value == 'ng' else 'warn',
+            )
+        else:
+            cycle_text, cycle_tone = f'节拍进行中 {sop.cycle_elapsed_s:.1f} s', 'accent'
+        stream_text = stream.text if stream.state != StreamState.CONNECTED else f'已连接 · {stream.source_label}'
+        return {
+            'name': name,
+            'label': status.label,
+            'state': stream.state.value,
+            'state_text': stream_text,
+            'state_tone': STREAM_TONE[stream.state],
+            'detail': stream.detail,
+            'source': stream.source_label,
+            'spec': stream.spec,
+            'sources': [(spec, describe_source(spec)) for spec in channel.config.sources],
+            'read_fps': stream.fps,
+            'infer_fps': status.infer_fps,
+            'dropped': status.dropped,
+            'reconnects': stream.reconnects,
+            'latency_ms': status.latency_ms,
+            'engine': status.engine,
+            'engine_errors': status.engine_errors,
+            'hud': list(result.hud) if result else [],
+            'sop': {
+                'steps': steps,
+                'cycle_index': sop.cycle_index if sop else 0,
+                'cycle_text': cycle_text,
+                'cycle_tone': cycle_tone,
+                'halted': bool(sop and sop.halted),
+                'current_text': (
+                    f'{current.label} {current.elapsed_s:.1f} / {current.timeout_s:g} s'
+                    if current is not None and current.elapsed_s is not None
+                    else ''
+                ),
+                'last_text': (
+                    f'上一节拍 {last.duration_s:.1f} s · {last.verdict_text}' if last is not None else '上一节拍 —'
+                ),
+                'last_tone': ('ok' if last.verdict == 'pass' else 'ng') if last is not None else 'neutral',
+                'passed': sop.passed if sop else 0,
+                'failed': sop.failed if sop else 0,
+            },
+        }
+
+    # ------------------------------------------------------------------ 指令
+
+    def command(self, channel: str, kind: str, detail: str = '') -> None:
+        self.channels[channel].command(kind, detail)
+
+    def switch_source(self, channel: str, spec: str) -> None:
+        self.channels[channel].switch_source(spec)
+
+    def simulate_loss(self, channel: str, down_s: float = 2.0) -> None:
+        self.channels[channel].simulate_loss(down_s)
+
+    def acknowledge(self, alarm_id: int) -> None:
+        self.alarms.acknowledge(alarm_id)
+
+    def mark_false_positive(self, alarm_id: int) -> None:
+        self.alarms.mark_false_positive(alarm_id)
+
+
+__all__ = ['LiveHost', 'STREAM_TONE']

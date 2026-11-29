@@ -1,0 +1,6 @@
+# ASCII-only: pip on Chinese Windows decodes BOM-less req files as GBK.
+# Runtime. Target: Windows IPC, Python 3.12.
+PySide6
+opencv-python
+numpy
+PyYAML

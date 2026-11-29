@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+.idea/
+.vscode/
+
+# 运行数据：日志、告警抓拍、告警记录
+data/
+dist/
+build/
+*.log
+
+# 每台机器自己的配置（RTSP 地址常带账号密码）
+*.local.yaml
+.env
+
+# 大文件：权重与视频样本走单独的存储（scripts/make_demo_video.py 可在本地生成演示视频）
+samples/
+*.onnx
+*.engine
+*.pt
+*.pth
+*.mp4
+*.avi
+*.mkv

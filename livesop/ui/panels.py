@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -26,7 +28,9 @@ from PySide6.QtWidgets import (
 )
 
 from livesop.core.alarms import AlarmEntry
+from livesop.core.discovery import CREDENTIALS_PLACEHOLDER, DiscoveryReport, FoundCamera, discover_all
 
+from .gui_thread import gui_thread
 from .theme import chip_style
 
 
@@ -280,9 +284,14 @@ class DebugBar(QWidget):
     switch_source = Signal(str)
     command = Signal(str)
     drop_stream = Signal()
+    #: 搜索结束（测试用）。
+    search_finished = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, search: Callable[[], DiscoveryReport] = discover_all) -> None:
         super().__init__(parent)
+        self._search = search
+        self._found: list[FoundCamera] = []
+        self._searching = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         frame, layout, _header = card('视频源与 Mock 调试')
@@ -290,12 +299,23 @@ class DebugBar(QWidget):
         row = QHBoxLayout()
         self.sources = QComboBox()
         self.sources.setEditable(True)
-        self.sources.setToolTip('可直接输入：synthetic: / file:路径 / usb:序号 / rtsp://地址')
+        self.sources.setToolTip('可直接输入：synthetic: / file:路径 / usb:序号 / rtsp://地址 / hik:序列号')
+        self.sources.activated.connect(self._picked)
         self.switch_button = QPushButton('切换')
         self.switch_button.clicked.connect(self._switch)
+        self.search_button = QPushButton('搜索相机')
+        self.search_button.setToolTip(
+            '搜索海康面阵相机（MVS）和局域网里的网络摄像机（ONVIF / 海康 SADP），结果加进下拉框'
+        )
+        self.search_button.clicked.connect(self.start_search)
         row.addWidget(self.sources, 1)
         row.addWidget(self.switch_button)
+        row.addWidget(self.search_button)
         layout.addLayout(row)
+        self.search_label = muted()
+        self.search_label.setWordWrap(True)
+        self.search_label.hide()
+        layout.addWidget(self.search_label)
         buttons = QGridLayout()
         for index, (text, kind) in enumerate(
             [('推进步骤', 'advance'), ('注入 NG', 'inject_ng'), ('注入超时', 'inject_timeout'), ('模拟断流', 'drop')]
@@ -318,8 +338,68 @@ class DebugBar(QWidget):
         index = self.sources.currentIndex()
         text = self.sources.currentText().strip()
         spec = self.sources.itemData(index) if index >= 0 and self.sources.itemText(index) == text else text
+        if spec and CREDENTIALS_PLACEHOLDER in spec:
+            self._picked(index)
+            self._say(f'先把地址里的“{CREDENTIALS_PLACEHOLDER}”换成摄像机的账号密码，再点切换')
+            return
         if spec:
             self.switch_source.emit(spec)
+
+    def _picked(self, index: int) -> None:
+        """选中要填账号密码的网络摄像机：把地址模板放进输入框、选中占位，直接打字就替换掉。"""
+
+        spec = self.sources.itemData(index) if index >= 0 else None
+        if not spec or CREDENTIALS_PLACEHOLDER not in spec:
+            return
+        editor = self.sources.lineEdit()
+        editor.setText(spec)
+        start = spec.index(CREDENTIALS_PLACEHOLDER)
+        editor.setSelection(start, len(CREDENTIALS_PLACEHOLDER))
+        editor.setFocus()
+
+    def _say(self, text: str) -> None:
+        self.search_label.setText(text)
+        self.search_label.setVisible(bool(text))
+
+    def _add_found(self) -> None:
+        known = {self.sources.itemData(i) for i in range(self.sources.count())}
+        for camera in self._found:
+            if camera.spec not in known:
+                self.sources.addItem(camera.label, camera.spec)
+                known.add(camera.spec)
+
+    def start_search(self) -> None:
+        """在工作线程里搜相机（要几秒），结果排回界面线程加进下拉框。"""
+
+        if self._searching:
+            return
+        self._searching = True
+        self.search_button.setEnabled(False)
+        self.search_button.setText('搜索中…')
+        self._say('正在搜索海康面阵相机和局域网里的网络摄像机……')
+
+        def work() -> None:
+            try:
+                report = self._search()
+            except Exception as error:  # noqa: BLE001 —— 搜索失败只提示，不影响别的
+                report = DiscoveryReport(notes=[f'搜索出错：{error}'])
+            gui_thread.post(lambda: self._search_done(report))
+
+        threading.Thread(target=work, name='live-discover', daemon=True).start()
+
+    def _search_done(self, report: DiscoveryReport) -> None:
+        try:
+            self._searching = False
+            self.search_button.setEnabled(True)
+            self.search_button.setText('搜索相机')
+        except RuntimeError:  # 窗口已经关了
+            return
+        found = {camera.spec: camera for camera in self._found}
+        found.update({camera.spec: camera for camera in report.cameras})
+        self._found = list(found.values())
+        self._add_found()
+        self._say(report.summary())
+        self.search_finished.emit()
 
     def show_channel(self, channel: dict[str, Any]) -> None:
         if channel['name'] != self._channel:
@@ -327,6 +407,7 @@ class DebugBar(QWidget):
             self.sources.clear()
             for spec, label in channel['sources']:
                 self.sources.addItem(label, spec)
+            self._add_found()
         self.engine_label.setText(f'引擎：{channel["engine"]}')
         detail = channel['detail'] or f'重连 {channel["reconnects"]} 次 · 引擎异常 {channel["engine_errors"]} 次'
         self.detail_label.setText(detail)

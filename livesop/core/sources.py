@@ -1,4 +1,4 @@
-"""视频源：RTSP 摄像头、USB 相机、本地视频文件循环播放、程序合成的演示画面。
+"""视频源：RTSP 摄像头、USB 相机、海康面阵相机、本地视频文件循环播放、程序合成的演示画面。
 
 每种源只做三件事：``open`` / ``read`` / ``close``。重连、断流判断、限速都在 ``StreamReader`` 里，源本身不起线程。
 
@@ -10,6 +10,7 @@
 | ``file:samples/demo.mp4`` | 视频文件，播完从头再来；相对路径相对配置文件所在目录的上一级（仓库根） |
 | ``usb:0`` / ``usb:0,width=1280,height=720,fps=30`` | USB 相机（Windows 上用 DirectShow 打开） |
 | ``rtsp://user:pass@192.168.1.64:554/...`` | RTSP 摄像头（FFmpeg，走 TCP，带打开 / 读帧超时） |
+| ``hik:DA1234567`` / ``hik:DA1234567,exposure_us=8000,gain=6,pixel_format=mono8`` | 海康面阵相机（MVS SDK，GigE / USB3），按序列号打开、连续取流（见 ``hik.py``） |
 """
 
 from __future__ import annotations
@@ -302,6 +303,10 @@ def _options(text: str) -> tuple[str, dict[str, str]]:
     return head, options
 
 
+#: ``hik:`` 写法可带的参数。
+HIK_OPTIONS = frozenset({'exposure_us', 'gain', 'pixel_format', 'timeout_ms'})
+
+
 def _number(options: dict[str, str], key: str, kind=int):
     if key not in options:
         return None
@@ -338,7 +343,24 @@ def parse_source(spec: str, *, base_dir: Path | None = None) -> FrameSource:
             height=_number(options, 'height'),
             fps=_number(options, 'fps', float),
         )
-    raise SourceError(f'不认识的视频源写法：{mask_url(spec)!r}（可用 synthetic: / file:路径 / usb:序号 / rtsp://地址）')
+    if lowered.startswith('hik:'):
+        head, options = _options(spec[4:])
+        unknown = sorted(set(options) - HIK_OPTIONS)
+        if unknown:
+            raise SourceError(f'海康相机参数不认识：{", ".join(unknown)}（可用 {" / ".join(sorted(HIK_OPTIONS))}）')
+        from .hik import HikAreaSource  # 只是类定义；SDK 到 open 时才加载
+
+        timeout_ms = _number(options, 'timeout_ms')
+        return HikAreaSource(
+            head,
+            exposure_us=_number(options, 'exposure_us', float),
+            gain=_number(options, 'gain', float),
+            pixel_format=options.get('pixel_format', 'auto'),
+            timeout_ms=1000 if timeout_ms is None else timeout_ms,
+        )
+    raise SourceError(
+        f'不认识的视频源写法：{mask_url(spec)!r}（可用 synthetic: / file:路径 / usb:序号 / rtsp://地址 / hik:序列号）'
+    )
 
 
 def describe_source(spec: str) -> str:

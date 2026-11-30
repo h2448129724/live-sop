@@ -149,7 +149,9 @@ def load_config(path: str | Path) -> LiveConfig:
         item = _mapping(item, where)
         source = item.get('source')
         if not isinstance(source, str) or not source.strip():
-            raise ConfigError(f'{where}.source 必须写（例如 synthetic: / file:samples/demo.mp4 / usb:0 / rtsp://…）')
+            raise ConfigError(
+                f'{where}.source 必须写（例如 synthetic: / file:samples/demo.mp4 / usb:0 / rtsp://… / hik:序列号）'
+            )
         extra = item.get('sources', [])
         if not isinstance(extra, list) or not all(isinstance(s, str) for s in extra):
             raise ConfigError(f'{where}.sources 应为字符串列表')

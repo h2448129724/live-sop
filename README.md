@@ -1,6 +1,6 @@
 # live-sop
 
-视觉 SOP 检测：接入视频流（RTSP 摄像头 / USB 相机 / 本地视频循环），按 SOP 步骤状态机判断作业顺序与节拍，
+视觉 SOP 检测：接入视频流（RTSP 摄像头 / USB 相机 / 海康面阵相机 / 本地视频循环），按 SOP 步骤状态机判断作业顺序与节拍，
 异常时告警并抓拍取证。PySide6 桌面程序，部署在 Windows 工控机上 7×24 运行。
 
 > 状态：演示版。检测引擎先用 `MockInspectionEngine` 占位（按橙色手套的位置推进步骤），视频、状态机、告警、界面整条链路已经通。
@@ -40,6 +40,21 @@ channels:
 视频源写法：`synthetic:`（合成画面）、`file:路径`（循环播放）、`usb:0`（可加 `,width=1280,height=720,fps=30`）、`rtsp://…`。
 界面和日志里显示的地址都去掉了账号密码。
 
+#### 海康面阵相机（GigE / USB3）
+
+只写序列号就行：
+
+```yaml
+channels:
+  main:
+    source: "hik:DA1234567"          # 可加 ,exposure_us=8000,gain=6,pixel_format=mono8,timeout_ms=1000
+```
+
+* 这台电脑要装海康 MVS（运行时版本与相机驱动一致），程序不自带；`python scripts/list_hik_cameras.py` 列出能枚举到的相机和序列号。
+* 相机是独占打开的：MVS 客户端开着同一台相机时连不上。GigE 相机的 IP 要和网卡在同一网段（不在同一网段也能枚举到序列号，但打不开）。
+* 连续取流、每次只取最新一帧；曝光、增益、像素格式不写就沿用相机当前设置，写了但相机不支持只记警告。
+* 厂商的 ctypes 封装放在 `3rdparty/MvImport/`（来自 cosmos 仓库）。**还没在现场相机上验证过。**
+
 ## 界面
 
 * **实时监控**：等比缩放的视频，叠层（各步骤 ROI、检测框）按归一化坐标画在画布上；四角 HUD：读取 / 推理 / 显示帧率、丢帧与结果延迟、
@@ -54,6 +69,7 @@ channels:
 main.py                  入口
 livesop/core/            不碰 Qt，可单测
   sources.py             视频源（RTSP / USB / 文件循环 / 合成）与写法解析
+  hik.py                 海康面阵相机（MVS SDK，按序列号打开、连续取流）
   latest.py              LatestSlot：写入即覆盖的“最新一份”
   reader.py              拉流线程：重连退避、断流判断、看门狗、切源
   sop.py                 SOP 步骤状态机
@@ -66,7 +82,8 @@ livesop/core/            不碰 Qt，可单测
   config.py              配置读取与校验
 livesop/ui/              PySide6 界面，只渲染宿主的视图与最新帧
 configs/                 工位配置
-scripts/                 截图、生成演示视频
+scripts/                 截图、生成演示视频、列出海康相机
+3rdparty/MvImport/       海康 MVS 的 ctypes 封装（厂商代码，原样保留）
 tests/                   pytest
 docs/design.md           设计说明（线程模型、接口、后续）
 ```

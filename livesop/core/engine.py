@@ -20,8 +20,8 @@ from .overlay import Overlay
 from .sop import CycleResult, SopEvent, SopMachine, SopView, StepSpec
 from .sources import FramePacket
 
-#: 操作员 / 调试栏能发给引擎的指令。
-COMMANDS = ('reset', 'release', 'advance', 'inject_ng', 'inject_timeout')
+#: 操作员 / 调试栏能发给引擎的指令；``pause`` / ``resume`` 由通道在视频断开 / 恢复时发（断流期间 SOP 不计时）。
+COMMANDS = ('reset', 'release', 'advance', 'inject_ng', 'inject_timeout', 'pause', 'resume')
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,16 +46,28 @@ class AlarmEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class Indicator:
+    """状态卡上的一盏灯（例如一个槽口）：``label`` 灯上的字，``tone`` 颜色，``value`` 灯下的小字（工程调试里显示）。"""
+
+    label: str
+    tone: str = 'neutral'
+    value: str = ''
+
+
+@dataclass(frozen=True, slots=True)
 class EngineResult:
     #: 这份结果是对哪一帧算的（没有新帧时沿用上一帧的序号）；画布据此判断叠层是否过期。
     frame_seq: int
     sop: SopView
     overlays: tuple[Overlay, ...] = ()
+    #: 状态卡上的大字：``(名字, 值)``，例如 ``('有片', '6 / 8')``。
     hud: tuple[tuple[str, str], ...] = ()
     alarms: tuple[AlarmEvent, ...] = ()
     cycle: CycleResult | None = None
     #: 处理这一帧用了多久（毫秒）。
     elapsed_ms: float = 0.0
+    #: 状态卡上的一排灯；没有就不显示。
+    indicators: tuple[Indicator, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +96,8 @@ class SopEngineBase:
     """带 SOP 状态机与指令队列的引擎底座；子类实现 ``inspect``。"""
 
     name = 'base'
+    #: 节拍结束后马上开始下一个；``False`` 时停在“已完成”，由子类在现场复位后调 ``machine.next_cycle()``。
+    auto_next = True
 
     def __init__(self) -> None:
         self.context: EngineContext | None = None
@@ -92,13 +106,16 @@ class SopEngineBase:
         self._lock = threading.Lock()
         self._overlays: tuple[Overlay, ...] = ()
         self._hud: tuple[tuple[str, str], ...] = ()
+        self._indicators: tuple[Indicator, ...] = ()
         self._frame_seq = 0
 
     # ------------------------------------------------------------------ 接口
 
     def start(self, context: EngineContext) -> None:
         self.context = context
-        self.machine = SopMachine(context.steps, cycle_timeout_s=context.cycle_timeout_s, clock=context.clock)
+        self.machine = SopMachine(
+            context.steps, cycle_timeout_s=context.cycle_timeout_s, clock=context.clock, auto_next=self.auto_next
+        )
 
     def command(self, command: EngineCommand) -> None:
         with self._lock:
@@ -119,6 +136,7 @@ class SopEngineBase:
             events.extend(frame_events)
             extra_alarms.extend(frame_alarms)
             self._overlays, self._hud, self._frame_seq = overlays, hud, frame.seq
+            self._indicators = self.indicators()
         events.extend(machine.tick())
         alarms = [*self.alarms_for(events), *extra_alarms]
         cycle = next((event.cycle for event in reversed(events) if event.kind == 'cycle_ended'), None)
@@ -130,6 +148,7 @@ class SopEngineBase:
             tuple(alarms),
             cycle,
             (time.perf_counter() - started) * 1000.0,
+            self._indicators,
         )
 
     # ------------------------------------------------------------------ 子类实现
@@ -140,6 +159,11 @@ class SopEngineBase:
         """看这一帧：返回 ``(叠层, HUD, 状态机事件, 额外告警)``；推进步骤就调 ``machine.pass_current`` 等。"""
 
         raise NotImplementedError
+
+    def indicators(self) -> tuple[Indicator, ...]:
+        """``inspect`` 之后调用：状态卡上的一排灯。默认没有。"""
+
+        return ()
 
     # ------------------------------------------------------------------ 公共部分
 
@@ -159,6 +183,10 @@ class SopEngineBase:
                 events.extend(machine.fail_current(command.detail or '手动注入 NG'))
             elif command.kind == 'inject_timeout':
                 events.extend(machine.timeout_current(command.detail or '手动注入超时'))
+            elif command.kind == 'pause':
+                machine.pause()
+            elif command.kind == 'resume':
+                machine.resume()
         return events
 
     @staticmethod
@@ -178,6 +206,7 @@ __all__ = [
     'EngineCommand',
     'EngineContext',
     'EngineResult',
+    'Indicator',
     'InspectionEngine',
     'SopEngineBase',
 ]

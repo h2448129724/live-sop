@@ -106,3 +106,50 @@ def test_rejects_empty_or_duplicate_steps():
         SopMachine([])
     with pytest.raises(ValueError):
         SopMachine([StepSpec('a', 'A', 1), StepSpec('a', 'A2', 1)])
+
+
+def test_pause_freezes_step_and_cycle_timing():
+    clock = FakeClock()
+    machine = SopMachine(STEPS, cycle_timeout_s=30, clock=clock)
+    machine.start()
+    clock.advance(4)
+    machine.pause()
+    assert machine.paused and machine.view().paused
+    clock.advance(100)  # 断流 100 秒：既不超时，也不算进用时
+    assert machine.tick() == []
+    view = machine.view()
+    assert view.steps[0].elapsed_s == pytest.approx(4) and view.cycle_elapsed_s == pytest.approx(4)
+    machine.pause()  # 重复暂停不影响
+    machine.resume()
+    machine.resume()
+    clock.advance(2)
+    assert machine.view().steps[0].elapsed_s == pytest.approx(6)
+    clock.advance(5)
+    assert kinds(machine.tick()) == ['step_timeout']  # 恢复后接着算：6 + 5 > 10
+
+
+def test_paused_changes_signature():
+    clock = FakeClock()
+    machine = SopMachine(STEPS, clock=clock)
+    machine.start()
+    before = machine.view().signature
+    machine.pause()
+    assert machine.view().signature != before
+
+
+def test_hold_after_cycle_until_next_cycle():
+    clock = FakeClock()
+    machine = SopMachine([StepSpec('eject', '出片', 10)], clock=clock, auto_next=False)
+    machine.start()
+    clock.advance(3)
+    events = machine.pass_current()
+    assert kinds(events) == ['step_passed', 'cycle_ended']  # 不马上开始下一个
+    view = machine.view()
+    assert view.done and view.current is None and view.steps[0].state == StepState.PASS
+    clock.advance(50)  # 停在“已完成”时不超时，用时也不走
+    assert machine.tick() == [] and machine.view().cycle_elapsed_s == pytest.approx(3)
+    assert machine.pass_current() == [] and machine.current_step is None
+    assert kinds(machine.next_cycle()) == ['step_started']
+    assert machine.next_cycle() == []  # 不在“已完成”时什么也不做
+    view = machine.view()
+    assert not view.done and view.cycle_index == 2 and view.cycle_elapsed_s == 0

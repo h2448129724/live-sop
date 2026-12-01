@@ -160,6 +160,10 @@ class LiveHost:
         current = sop.steps[sop.current] if sop and sop.current is not None else None
         if sop is None:
             cycle_text, cycle_tone = '等待开始', 'neutral'
+        elif sop.done:
+            cycle_text, cycle_tone = f'本轮完成 {sop.cycle_elapsed_s:.1f} s，等现场复位', 'ok'
+        elif sop.paused and not sop.halted:
+            cycle_text, cycle_tone = f'视频断开，计时暂停 {sop.cycle_elapsed_s:.1f} s', 'warn'
         elif sop.halted:
             cycle_text, cycle_tone = (
                 f'停在「{current.label}」，等待放行或复位',
@@ -186,6 +190,7 @@ class LiveHost:
             'engine': status.engine,
             'engine_errors': status.engine_errors,
             'hud': list(result.hud) if result else [],
+            'indicators': [(item.label, item.tone, item.value) for item in result.indicators] if result else [],
             'sop': {
                 'steps': steps,
                 'cycle_index': sop.cycle_index if sop else 0,
@@ -201,6 +206,21 @@ class LiveHost:
                     f'上一节拍 {last.duration_s:.1f} s · {last.verdict_text}' if last is not None else '上一节拍 —'
                 ),
                 'last_tone': ('ok' if last.verdict == 'pass' else 'ng') if last is not None else 'neutral',
+                'last_verdict': last.verdict_text if last is not None else '',
+                'last_duration': last.duration_s if last is not None else None,
+                'last_index': last.index if last is not None else 0,
+                'paused': bool(sop and sop.paused),
+                'done': bool(sop and sop.done),
+                'cycle_elapsed': sop.cycle_elapsed_s if sop else 0.0,
+                'standard': status.standard_s,
+                # 用时条的上限：当前步骤的超时，没有就用节拍超时
+                'timeout': (current.timeout_s if current is not None and current.timeout_s else None)
+                or self.config.cycle_timeout_s
+                or None,
+                'step_index': sop.current if sop and sop.current is not None else None,
+                'halt_text': (f'{current.label} {current.text}' if sop and sop.halted and current else ''),
+                'halt_reason': current.reason if sop and sop.halted and current else '',
+                'halt_tone': current.tone if sop and sop.halted and current else 'neutral',
                 'passed': sop.passed if sop else 0,
                 'failed': sop.failed if sop else 0,
             },

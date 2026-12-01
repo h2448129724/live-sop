@@ -57,10 +57,23 @@ QListWidget::item:selected {{ background: #222833; }}
 QProgressBar {{ background: #2a2f38; border: none; border-radius: 2px; max-height: 4px; }}
 QProgressBar::chunk {{ background: {TONE_COLOR['accent']}; border-radius: 2px; }}
 QStatusBar {{ color: {TEXT_MUTED}; }}
+QFrame#drawer {{ background: {BACKGROUND}; border-left: 1px solid {BORDER}; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
 QScrollBar::handle:vertical {{ background: #353c48; border-radius: 4px; min-height: 24px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
 """
+
+
+def alarm_button_style(tone: str) -> str:
+    """顶栏告警按钮：有待确认告警时红色。"""
+
+    if not tone:
+        return ''
+    color = tone_color(tone)
+    return (
+        f'QPushButton {{ color: {color.name()}; border-color: {color.name()};'
+        f' background: rgba({color.red()}, {color.green()}, {color.blue()}, 40); }}'
+    )
 
 
 def apply_theme(app: QApplication) -> None:
@@ -72,4 +85,14 @@ def apply_theme(app: QApplication) -> None:
     app.setStyleSheet(STYLESHEET)
 
 
-__all__ = ['BACKGROUND', 'CANVAS', 'STYLESHEET', 'TEXT_MUTED', 'TONE_COLOR', 'apply_theme', 'chip_style', 'tone_color']
+__all__ = [
+    'BACKGROUND',
+    'CANVAS',
+    'STYLESHEET',
+    'TEXT_MUTED',
+    'TONE_COLOR',
+    'alarm_button_style',
+    'apply_theme',
+    'chip_style',
+    'tone_color',
+]

@@ -64,6 +64,14 @@ def test_simulated_stream_loss_raises_stream_alarm_and_recovers(host):
     )
 
 
+def test_stream_loss_pauses_sop_timing(host):
+    assert wait_until(lambda: host.channel_view('main')['state'] == 'connected')
+    host.simulate_loss('main', 1.0)
+    assert wait_until(lambda: host.channel_view('main')['sop']['paused'])
+    assert '计时暂停' in host.channel_view('main')['sop']['cycle_text']
+    assert wait_until(lambda: not host.channel_view('main')['sop']['paused'])
+
+
 def test_view_is_plain_data(host):
     assert wait_until(lambda: host.result('main') is not None)
     view = host.view()

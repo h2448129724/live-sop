@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import logging
+import statistics
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,9 @@ from .sources import FramePacket
 logger = logging.getLogger('livesop.channel')
 
 ENGINE_ERROR_LOG_INTERVAL_S = 10.0
+#: 标准节拍取最近多少个 PASS 节拍用时的中位数；至少要有几个才给。
+STANDARD_WINDOW = 20
+STANDARD_MIN_CYCLES = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +43,8 @@ class ChannelStatus:
     engine_errors: int
     latency_ms: float | None
     engine: str
+    #: 标准节拍用时（最近 PASS 节拍用时的中位数）；还不够数时为 ``None``。
+    standard_s: float | None = None
 
 
 class LiveChannel:
@@ -84,6 +91,7 @@ class LiveChannel:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._was_connected = False
+        self._pass_durations: deque[float] = deque(maxlen=STANDARD_WINDOW)
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -131,11 +139,14 @@ class LiveChannel:
                 self._engine_errors,
                 self._latency_ms,
                 getattr(self.engine, 'name', type(self.engine).__name__),
+                (statistics.median(self._pass_durations) if len(self._pass_durations) >= STANDARD_MIN_CYCLES else None),
             )
 
     # ------------------------------------------------------------------ 线程
 
     def _on_stream_state(self, status: StreamStatus) -> None:
+        # 没有画面就没法判断：断流期间 SOP 停止计时，免得重连的那段时间被算成超时。
+        self.engine.command(EngineCommand('resume' if status.state == StreamState.CONNECTED else 'pause'))
         if status.state == StreamState.CONNECTED:
             self._was_connected = True
         elif status.state == StreamState.RECONNECTING and self._was_connected:
@@ -177,6 +188,9 @@ class LiveChannel:
             for alarm in result.alarms:
                 self._alarms.add(self.name, alarm, last_frame.image if last_frame else None, result.overlays)
             if result.cycle is not None:
+                if result.cycle.verdict == 'pass':
+                    with self._lock:
+                        self._pass_durations.append(result.cycle.duration_s)
                 logger.info(
                     '通道 %s：节拍 %d 结束 %s，用时 %.1f 秒',
                     self.name,

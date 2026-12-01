@@ -1,7 +1,9 @@
 """出片检查：模型判断 8 个槽口各自有没有圆片。
 
 每个槽口只出两类概率：空、有片。连续几帧都像有片才算有，连续几帧都像空才算空。
-8 个同时有片并稳住一会儿，SOP 的「出片」通过。
+8 个同时有片并稳住一会儿，SOP 的「出片」通过，节拍停在“出片完成”；
+片被拿走、槽口空出来（有片数不超过 ``rearm_below`` 并持续 ``clear_s`` 秒）后才开始下一个节拍，
+所以节拍用时不含拿片的时间。拿没拿完是下一阶段的事，这里不判。
 """
 
 from __future__ import annotations
@@ -10,7 +12,7 @@ from collections.abc import Callable, Sequence
 
 import numpy as np
 
-from .engine import EngineContext, SopEngineBase
+from .engine import EngineContext, Indicator, SopEngineBase
 from .overlay import Box
 from .sop import SopEvent, SopMachine
 from .wafer_infer import CLASS_PRESENT, SlotPredictor
@@ -36,6 +38,7 @@ class WaferEngine(SopEngineBase):
     """实时给出每个槽口有没有片；8 个都有并稳住 ``stable_s`` 秒则「出片」通过。"""
 
     name = 'WaferEngine'
+    auto_next = False
 
     def start(self, context: EngineContext) -> None:
         super().start(context)
@@ -95,8 +98,10 @@ class WaferEngine(SopEngineBase):
         if count <= self.rearm_below:
             if self._clear_since is None:
                 self._clear_since = now
-            elif not self._armed and now - self._clear_since >= self.clear_s:
+            if now - self._clear_since >= self.clear_s:
                 self._armed = True
+                if machine.done:  # 片拿走了：开始下一轮出片
+                    events.extend(machine.next_cycle())
         else:
             self._clear_since = None
         if self._armed and count == 8:
@@ -120,9 +125,23 @@ class WaferEngine(SopEngineBase):
                 tone, text = 'neutral', str(index + 1)
             overlays.append(Box(x0, y0, x1, y1, text, tone))
         missing = ' '.join(str(index + 1) for index, on in enumerate(present) if not on)
-        state = '出片' if self._armed else '等挑完'
-        hud = ((state, f'{count}/8'), ('缺', missing or '无'))
+        hud = (('有片', f'{count} / 8'), ('缺', missing or '无'))
         return tuple(overlays), hud, events, []
+
+    def indicators(self) -> tuple[Indicator, ...]:
+        """8 盏灯：有片绿；没判有片但概率在两个阈值之间（拿不准）黄；空灰。灯下是有片概率。"""
+
+        lamps = []
+        for index in range(8):
+            present_p = float(self._probs[index, CLASS_PRESENT])
+            if self._on[index]:
+                tone = 'ok'
+            elif self.off_p < present_p < self.on_p:
+                tone = 'warn'
+            else:
+                tone = 'neutral'
+            lamps.append(Indicator(str(index + 1), tone, f'{present_p:.2f}'))
+        return tuple(lamps)
 
 
 __all__ = ['WaferEngine', 'default_slots']

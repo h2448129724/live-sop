@@ -1,4 +1,7 @@
-"""主窗口：顶栏（标题、通道、视图切换）+ 两种页面（单路：看板 / 工程调试；2×2 分屏）。
+"""主窗口：顶栏（标题、通道、视频源、连接状态、告警、调试、视图切换）+ 两种页面（单路：看板 / 工程调试；2×2 分屏）。
+
+单路页面以画面为主：画面占满宽度，下方一条状态条（``SopStrip``）。告警、调试（步骤明细 + Mock 按钮）是从右侧滑出的抽屉，
+盖在画面上，不常驻占位；顶栏按钮上显示待确认告警数。看板用大号状态条、画面上不画帧率；F11 全屏 / 退出全屏，Esc 退出全屏。
 
 刷新分三种节奏，界面线程上都不读帧、不缩放大图：
 * 画面：``QTimer`` 按显示帧率从 ``DisplayPrep`` 取最新的显示图、从宿主取最新的结果，有变化才 ``update()``；
@@ -15,6 +18,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -31,6 +35,9 @@ from livesop.core.meters import FpsMeter
 from .display_prep import DisplayPrep
 from .gui_thread import gui_thread
 from .panels import AlarmPanel, DebugBar, SnapshotDialog, SopPanel, card, chip, set_chip
+from .sop_strip import SopStrip
+from .source_picker import SourcePicker
+from .theme import alarm_button_style
 from .video_canvas import VideoCanvas
 
 logger = logging.getLogger('livesop.ui')
@@ -56,6 +63,46 @@ class _GridCell(QWidget):
         layout.addWidget(self.canvas, 1)
 
 
+class _Drawer(QFrame):
+    """从页面右侧滑出的面板：盖在画面上（不盖下面的状态条），宽度固定。"""
+
+    WIDTH = 460
+
+    def __init__(self, page: QWidget, content: QWidget) -> None:
+        super().__init__(page)
+        self.setObjectName('drawer')
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.addWidget(content)
+        self.hide()
+
+    def place(self, width: int, height: int) -> None:
+        drawer_width = min(self.WIDTH, width)
+        self.setGeometry(width - drawer_width, 0, drawer_width, max(0, height))
+
+
+class _Page(QWidget):
+    """单路页面：画面或状态条大小变了，就把抽屉贴到画面右侧（到状态条上沿为止）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.drawers: list[_Drawer] = []
+        self.canvas: QWidget | None = None
+
+    def place_drawers(self) -> None:
+        height = self.canvas.geometry().bottom() + 1 if self.canvas is not None else self.height()
+        for drawer in self.drawers:
+            drawer.place(self.width(), height)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.place_drawers()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.place_drawers()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, host: LiveHost, *, view: str | None = None) -> None:
         super().__init__()
@@ -70,6 +117,7 @@ class MainWindow(QMainWindow):
         self._refresh_pending = False
         self._started_at = time.monotonic()
         self._closed = False
+        self._drawer: str | None = None
 
         self.prep = DisplayPrep(host, max_fps=host.config.display_fps)
         self._build()
@@ -106,18 +154,25 @@ class MainWindow(QMainWindow):
         self.channel_box.currentIndexChanged.connect(lambda _i: self.set_focus(self.channel_box.currentData()))
         self.channel_box.setVisible(len(self._names) > 1)
         top.addWidget(self.channel_box)
-        source_label = QLabel('视频源')
-        source_label.setObjectName('muted')
-        top.addWidget(source_label)
-        self.source_box = QComboBox()
-        self.source_box.setMinimumContentsLength(22)
-        self.source_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.source_box.setToolTip('实时监控或本地录像，选中即切换')
-        self.source_box.activated.connect(self._on_source_picked)
-        self._source_specs: tuple[str, ...] = ()
-        self._wanted_source: str | None = None
-        top.addWidget(self.source_box)
+        top.addSpacing(8)
+        self.source_picker = SourcePicker()
+        self.source_picker.switch_source.connect(lambda spec: self.host.switch_source(self._focus, spec))
+        top.addWidget(self.source_picker)
+        top.addSpacing(8)
+        self.stream_chip = chip()
+        top.addWidget(self.stream_chip)
         top.addStretch(1)
+        self.alarm_button = QPushButton('告警')
+        self.alarm_button.setCheckable(True)
+        self.alarm_button.setToolTip('告警与取证')
+        self.alarm_button.clicked.connect(lambda checked: self._open_drawer('alarms' if checked else None))
+        top.addWidget(self.alarm_button)
+        self.debug_button = QPushButton('调试')
+        self.debug_button.setCheckable(True)
+        self.debug_button.setToolTip('步骤明细与 Mock 调试')
+        self.debug_button.clicked.connect(lambda checked: self._open_drawer('debug' if checked else None))
+        top.addWidget(self.debug_button)
+        top.addSpacing(12)
         self.mode_group = QButtonGroup(self)
         self.mode_buttons: dict[str, QPushButton] = {}
         for key, text in VIEW_LABELS.items():
@@ -138,42 +193,40 @@ class MainWindow(QMainWindow):
         self.statusBar().addWidget(self.status_label, 1)
 
     def _build_single(self) -> QWidget:
-        page = QWidget()
-        row = QHBoxLayout(page)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(10)
-
-        left = QVBoxLayout()
-        left.setSpacing(10)
-        monitor, monitor_layout, header = card('实时监控')
-        self.monitor_title = header.itemAt(0).widget()
-        self.monitor_state = chip()
-        header.addWidget(self.monitor_state)
+        page = _Page()
+        column = QVBoxLayout(page)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(8)
         self.canvas = VideoCanvas()
         self.canvas.resized.connect(self._update_targets)
-        monitor_layout.addWidget(self.canvas, 1)
-        left.addWidget(monitor, 5)
+        self.canvas.resized.connect(page.place_drawers)  # 看板 / 工程调试切换时状态条高度会变
+        column.addWidget(self.canvas, 1)
+        page.canvas = self.canvas
+        self.strip = SopStrip()
+        self.strip.reset_clicked.connect(lambda: self.host.command(self._focus, 'reset'))
+        self.strip.release_clicked.connect(lambda: self.host.command(self._focus, 'release'))
+        column.addWidget(self.strip)
+
+        # 抽屉：盖在页面右侧，不进布局
         self.alarm_panel = AlarmPanel()
         self.alarm_panel.acknowledge.connect(self.host.acknowledge)
         self.alarm_panel.false_positive.connect(self.host.mark_false_positive)
         self.alarm_panel.open_snapshot.connect(self._open_snapshot)
-        left.addWidget(self.alarm_panel, 2)
-
-        right = QVBoxLayout()
-        right.setSpacing(10)
+        debug = QWidget()
+        debug_layout = QVBoxLayout(debug)
+        debug_layout.setContentsMargins(0, 0, 0, 0)
+        debug_layout.setSpacing(10)
         self.sop_panel = SopPanel()
         self.sop_panel.reset_clicked.connect(lambda: self.host.command(self._focus, 'reset'))
         self.sop_panel.release_clicked.connect(lambda: self.host.command(self._focus, 'release'))
-        right.addWidget(self.sop_panel)
+        debug_layout.addWidget(self.sop_panel)
         self.debug_bar = DebugBar()
-        self.debug_bar.switch_source.connect(lambda spec: self.host.switch_source(self._focus, spec))
         self.debug_bar.command.connect(lambda kind: self.host.command(self._focus, kind))
         self.debug_bar.drop_stream.connect(lambda: self.host.simulate_loss(self._focus))
-        right.addWidget(self.debug_bar)
-        right.addStretch(1)
-
-        row.addLayout(left, 7)
-        row.addLayout(right, 4)
+        debug_layout.addWidget(self.debug_bar)
+        debug_layout.addStretch(1)
+        self.drawers = {'alarms': _Drawer(page, self.alarm_panel), 'debug': _Drawer(page, debug)}
+        page.drawers = list(self.drawers.values())
         return page
 
     def _build_grid(self) -> QWidget:
@@ -210,7 +263,13 @@ class MainWindow(QMainWindow):
         self._view = view
         self.mode_buttons[view].setChecked(True)
         self.stack.setCurrentIndex(1 if view == 'grid' else 0)
-        self.debug_bar.setVisible(view == 'workbench')
+        board = view == 'board'
+        self.strip.set_large(board)
+        self.strip.set_detail(not board)
+        self.debug_button.setVisible(view == 'workbench')
+        self.alarm_button.setVisible(view != 'grid')
+        if view == 'grid' or (board and self._drawer == 'debug'):
+            self._open_drawer(None)
         self.channel_box.setEnabled(view != 'grid')
         self._update_targets()
         self.refresh_panels()
@@ -219,7 +278,6 @@ class MainWindow(QMainWindow):
         if not name or name == self._focus:
             return
         self._focus = name
-        self._wanted_source = None
         self.canvas.clear_image()
         self.canvas.set_result((), 0)
         self._result_seq.pop(id(self.canvas), None)
@@ -230,6 +288,19 @@ class MainWindow(QMainWindow):
         self.channel_box.setCurrentIndex(self._names.index(name))
         self.set_focus(name)
         self.set_view('workbench')
+
+    def _open_drawer(self, name: str | None) -> None:
+        """打开一个抽屉（同时只开一个）；``None`` 收起。"""
+
+        self._drawer = name
+        for key, drawer in self.drawers.items():
+            drawer.setVisible(key == name)
+            if key == name:
+                drawer.raise_()
+        self.alarm_button.setChecked(name == 'alarms')
+        self.debug_button.setChecked(name == 'debug')
+        if name is not None:
+            self.refresh_panels()
 
     def _visible_canvases(self) -> dict[str, VideoCanvas]:
         if self._view == 'grid':
@@ -275,21 +346,28 @@ class MainWindow(QMainWindow):
         view = self.host.view()
         channels = {channel['name']: channel for channel in view['channels']}
         focus = channels[self._focus]
-        self._show_sources(focus)
+        self.source_picker.show_channel(focus)
 
+        set_chip(self.stream_chip, focus['state_text'], focus['state_tone'])
+        pending = view['alarms']['counts'].get('new', 0)
+        self.alarm_button.setText(f'告警 {pending}' if pending else '告警')
+        tone = 'ng' if pending else ''
+        if self.alarm_button.property('tone') != tone:
+            self.alarm_button.setProperty('tone', tone)
+            self.alarm_button.setStyleSheet(alarm_button_style(tone))
         if self._view != 'grid':
-            self.monitor_title.setText(f'实时监控 · {focus["label"]}')
-            set_chip(self.monitor_state, focus['state_text'], focus['state_tone'])
             self._apply_hud(self.canvas, focus)
-            self.sop_panel.show_sop(focus['sop'])
-            if self._view == 'workbench':
+            self.strip.show_channel(focus)
+            if self._drawer == 'debug':
+                self.sop_panel.show_sop(focus['sop'])
                 self.debug_bar.show_channel(focus)
-            self.alarm_panel.show_alarms(
-                self.host.alarms.entries(),
-                view['alarms']['version'],
-                view['alarms']['counts'],
-                self.host.config.alarms.max_entries,
-            )
+            if self._drawer == 'alarms':
+                self.alarm_panel.show_alarms(
+                    self.host.alarms.entries(),
+                    view['alarms']['version'],
+                    view['alarms']['counts'],
+                    self.host.config.alarms.max_entries,
+                )
         else:
             for name, cell in self.cells.items():
                 channel = channels[name]
@@ -314,44 +392,21 @@ class MainWindow(QMainWindow):
             f'{len(channels)} 路 · 告警待确认 {counts.get("new", 0)}'
         )
 
-    def _show_sources(self, channel: dict) -> None:
-        specs = tuple(spec for spec, _label in channel['sources'])
-        if specs != self._source_specs:
-            self._source_specs = specs
-            self.source_box.blockSignals(True)
-            self.source_box.clear()
-            for spec, label in channel['sources']:
-                self.source_box.addItem(label, spec)
-            self.source_box.blockSignals(False)
-        if self.source_box.view().isVisible():
-            return
-        spec = channel['spec']
-        if self._wanted_source and self._wanted_source != spec:
-            spec = self._wanted_source
-        elif self._wanted_source == spec:
-            self._wanted_source = None
-        index = self.source_box.findData(spec)
-        if index >= 0 and index != self.source_box.currentIndex():
-            self.source_box.blockSignals(True)
-            self.source_box.setCurrentIndex(index)
-            self.source_box.blockSignals(False)
-
-    def _on_source_picked(self, index: int) -> None:
-        spec = self.source_box.itemData(index)
-        if spec:
-            self._wanted_source = spec
-            self.host.switch_source(self._focus, spec)
-
     def _apply_hud(self, canvas: VideoCanvas, channel: dict) -> None:
-        latency = channel['latency_ms']
-        canvas.set_hud(
-            top_left=(
-                f'读 {_fps(channel["read_fps"])} · 推理 {_fps(channel["infer_fps"])} · '
-                f'显示 {_fps(self._display_meters[channel["name"]].fps())} FPS'
-            ),
-            top_right=f'丢帧 {channel["dropped"]} · 结果延迟 {latency:.0f} ms' if latency is not None else '',
-            bottom_left=f'当前：{channel["sop"]["current_text"]}' if channel['sop']['current_text'] else '',
-        )
+        if self._view == 'board':  # 看板只看画面和状态条
+            canvas.set_hud(top_left='', top_right='', bottom_left='')
+        else:
+            latency = channel['latency_ms']
+            canvas.set_hud(
+                top_left=(
+                    f'读 {_fps(channel["read_fps"])} · 推理 {_fps(channel["infer_fps"])} · '
+                    f'显示 {_fps(self._display_meters[channel["name"]].fps())} FPS · '
+                    + (f'延迟 {latency:.0f} ms · ' if latency is not None else '')
+                    + f'丢帧 {channel["dropped"]}'
+                ),
+                top_right='',
+                bottom_left='',
+            )
         canvas.set_placeholder(channel['detail'] or channel['state_text'])
         canvas.update()
 
@@ -359,6 +414,22 @@ class MainWindow(QMainWindow):
         entry = self.host.alarms.get(alarm_id)
         if entry is not None:
             SnapshotDialog(entry, self).exec()
+
+    # ------------------------------------------------------------------ 全屏
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_F11:
+            self.toggle_fullscreen()
+        elif event.key() == Qt.Key.Key_Escape and self.isFullScreen():
+            self.showNormal()
+        else:
+            super().keyPressEvent(event)
 
     # ------------------------------------------------------------------ 关闭
 

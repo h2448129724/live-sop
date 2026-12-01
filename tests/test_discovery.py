@@ -109,7 +109,7 @@ def test_discover_network_finishes_within_timeout():
     assert isinstance(cameras, list) and isinstance(notes, list)
 
 
-# ---------------------------------------------------------------------- 调试栏
+# ---------------------------------------------------------------------- 顶栏的视频源选择
 
 
 @pytest.fixture(scope='module')
@@ -130,69 +130,80 @@ def pump(app, seconds, until):
     return False
 
 
-def test_debug_bar_search_adds_cameras_and_asks_for_credentials(app):
-    from livesop.ui.panels import DebugBar
+def channel(name='main', spec='synthetic:', sources=(('synthetic:', '合成画面'),)):
+    return {'name': name, 'spec': spec, 'sources': list(sources)}
+
+
+def specs_of(picker):
+    return [picker.combo.itemData(i) for i in range(picker.combo.count()) if picker.combo.itemText(i)]
+
+
+def test_source_picker_search_credentials_and_custom(app):
+    from livesop.ui.source_picker import CUSTOM, SourcePicker
 
     network = parse_onvif_reply(ONVIF_MATCH)
     report = DiscoveryReport([FoundCamera('hik:DA0001', '海康 · DA0001', 'hik_area'), network])
-    bar = DebugBar(search=lambda: report)
-    bar.show_channel(
-        {
-            'name': 'main',
-            'sources': [('synthetic:', '合成画面')],
-            'engine': 'mock',
-            'detail': '',
-            'reconnects': 0,
-            'engine_errors': 0,
-        }
+    answers = {'credentials': None, 'custom': None}
+    picker = SourcePicker(
+        search=lambda: report,
+        ask_credentials=lambda _parent, address: answers['credentials'],
+        ask_custom=lambda _parent: answers['custom'],
     )
+    picker.show_channel(channel())
+    assert specs_of(picker) == ['synthetic:', CUSTOM]
     switched = []
-    bar.switch_source.connect(switched.append)
+    picker.switch_source.connect(switched.append)
     finished = []
-    bar.search_finished.connect(lambda: finished.append(True))
+    picker.search_finished.connect(lambda: finished.append(True))
 
-    bar.search_button.click()
-    assert not bar.search_button.isEnabled()
+    picker.search_button.click()
+    assert not picker.search_button.isEnabled()
     assert pump(app, 3, lambda: finished)
-    assert bar.search_button.isEnabled()
-    specs = [bar.sources.itemData(i) for i in range(bar.sources.count())]
-    assert specs == ['synthetic:', 'hik:DA0001', network.spec]
-    assert '海康面阵相机 1 台' in bar.search_label.text()
+    assert picker.search_button.isEnabled()
+    assert specs_of(picker) == ['synthetic:', 'hik:DA0001', network.spec, CUSTOM]
+    assert '海康面阵相机 1 台' in picker.summary.toolTip()
 
-    # 选中网络摄像机：地址模板进输入框，占位被选中；不填账号密码不让切
-    index = specs.index(network.spec)
-    bar.sources.setCurrentIndex(index)
-    bar.sources.activated.emit(index)
-    editor = bar.sources.lineEdit()
-    assert editor.text() == network.spec and editor.selectedText() == CREDENTIALS_PLACEHOLDER
-    bar.switch_button.click()
-    assert not switched and '账号密码' in bar.search_label.text()
-    editor.insert('admin:secret')
-    bar.switch_button.click()
-    assert switched == ['rtsp://admin:secret@192.168.1.64:554/Streaming/Channels/102']
+    # 海康面阵相机：选中即切
+    picker.combo.activated.emit(1)
+    assert switched == ['hik:DA0001']
 
-    # 选海康面阵相机直接切
-    bar.sources.setCurrentIndex(1)
-    bar.switch_button.click()
-    assert switched[-1] == 'hik:DA0001'
+    # 网络摄像机：问账号密码；取消就不切
+    index = specs_of(picker).index(network.spec)
+    picker.combo.activated.emit(index)
+    assert switched == ['hik:DA0001']
+    answers['credentials'] = ('admin', 'p@ss')
+    picker.combo.activated.emit(index)
+    live = 'rtsp://admin:p@ss@192.168.1.64:554/Streaming/Channels/102'
+    assert switched[-1] == live
+    # 列表里没有它：顶上占一项，名字里不带密码
+    assert picker.combo.itemData(0) == live and 'p@ss' not in picker.combo.itemText(0)
+    assert picker.combo.currentIndex() == 0
 
-    # 换了通道，搜到的相机还在
-    bar.show_channel({'name': 'other', 'sources': [('usb:0', 'USB · 0')], 'engine': 'mock', 'detail': '',
-                      'reconnects': 0, 'engine_errors': 0})  # fmt: skip
-    assert [bar.sources.itemData(i) for i in range(bar.sources.count())] == ['usb:0', 'hik:DA0001', network.spec]
-    bar.deleteLater()
+    # 自定义…
+    picker.combo.activated.emit(picker.combo.findData(CUSTOM))
+    assert switched[-1] == live  # 取消
+    answers['custom'] = 'usb:1'
+    picker.combo.activated.emit(picker.combo.findData(CUSTOM))
+    assert switched[-1] == 'usb:1'
+
+    # 通道真切过去之后，列表停在正在用的那项；换通道后搜到的相机还在
+    picker.show_channel(channel(spec='hik:DA0001'))
+    assert picker.combo.currentData() == 'hik:DA0001'
+    picker.show_channel(channel(name='other', spec='usb:0', sources=[('usb:0', 'USB · 0')]))
+    assert specs_of(picker) == ['usb:0', 'hik:DA0001', network.spec, CUSTOM]
+    picker.deleteLater()
 
 
-def test_debug_bar_search_error_is_shown(app):
-    from livesop.ui.panels import DebugBar
+def test_source_picker_search_error_is_shown(app):
+    from livesop.ui.source_picker import SourcePicker
 
     def boom():
         raise OSError('网卡坏了')
 
-    bar = DebugBar(search=boom)
+    picker = SourcePicker(search=boom)
     finished = []
-    bar.search_finished.connect(lambda: finished.append(True))
-    bar.start_search()
+    picker.search_finished.connect(lambda: finished.append(True))
+    picker.start_search()
     assert pump(app, 3, lambda: finished)
-    assert '网卡坏了' in bar.search_label.text()
-    bar.deleteLater()
+    assert '网卡坏了' in picker.summary.toolTip()
+    picker.deleteLater()

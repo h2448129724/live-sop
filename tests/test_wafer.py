@@ -56,8 +56,8 @@ def test_all_eight_stable_passes_once_then_waits_for_them_to_leave():
     clock.advance(0.5)
     result = show(engine, script, 10)
     assert result.sop.passed == 1
-    assert result.sop.steps[0].state == StepState.RUNNING
-    assert result.hud[0] == ('等挑完', '8/8')
+    assert result.sop.done and result.sop.steps[0].state == StepState.PASS  # 停在“出片完成”，不马上开始下一轮
+    assert result.hud[0] == ('有片', '8 / 8')
     assert sum(isinstance(item, Box) and item.tone == 'ok' for item in result.overlays) == 8
 
     clock.advance(0.5)
@@ -74,7 +74,8 @@ def test_all_eight_stable_passes_once_then_waits_for_them_to_leave():
     script.filled = set()
     show(engine, script, 50, 2)  # 连续两帧空，槽口确认变空
     clock.advance(0.7)
-    show(engine, script, 60)  # 空开够久，允许下一轮
+    result = show(engine, script, 60)  # 空开够久，开始下一轮
+    assert not result.sop.done and result.sop.cycle_index == 2 and result.sop.cycle_elapsed_s == 0
     script.filled = set(range(8))
     show(engine, script, 70, 2)
     clock.advance(0.5)
@@ -90,8 +91,8 @@ def test_seven_present_stays_running_and_names_the_gap():
     clock.advance(1.0)
     result = show(engine, script, 10)
     assert result.sop.steps[0].state == StepState.RUNNING
-    assert result.hud[0] == ('出片', '7/8')
-    assert result.hud[1] == ('缺', '8')
+    assert result.hud == (('有片', '7 / 8'), ('缺', '8'))
+    assert [lamp.tone for lamp in result.indicators] == ['ok'] * 7 + ['neutral']
 
 
 def test_one_uncertain_frame_does_not_flip_a_filled_slot():

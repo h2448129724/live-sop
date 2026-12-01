@@ -68,6 +68,8 @@ class LiveConfig:
     cycle_timeout_s: float | None
     alarms: AlarmConfig
     data_dir: Path
+    #: 启动时全屏（看板机）。
+    fullscreen: bool = False
 
 
 def deep_merge(base: Mapping, override: Mapping) -> dict:
@@ -237,6 +239,9 @@ def load_config(path: str | Path) -> LiveConfig:
 
     data_dir = base_dir / str(raw.get('data_dir', 'data'))
     alarms_raw = _mapping(raw.get('alarms'), 'alarms')
+    fullscreen = raw.get('fullscreen', False)
+    if not isinstance(fullscreen, bool):
+        raise ConfigError(f'fullscreen 应为 true / false，实际为 {fullscreen!r}')
     directory = alarms_raw.get('directory', 'alarms')
     alarms = AlarmConfig(
         None if directory is None else data_dir / str(directory),
@@ -256,6 +261,7 @@ def load_config(path: str | Path) -> LiveConfig:
         _number(sop_raw.get('cycle_timeout_s'), 'sop.cycle_timeout_s', minimum=0, allow_none=True),
         alarms,
         data_dir,
+        fullscreen,
     )
 
 

@@ -46,7 +46,10 @@ def main(argv: list[str] | None = None) -> int:
     host.start()
     window = MainWindow(host, view=args.view)
     app.aboutToQuit.connect(window.shutdown)
-    window.show()
+    if config.fullscreen:
+        window.showFullScreen()  # F11 / Esc 退出全屏
+    else:
+        window.show()
     return app.exec()
 
 

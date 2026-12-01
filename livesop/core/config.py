@@ -23,12 +23,20 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class SourceChoice:
+    """下拉里的一项。``label`` 为空时用地址自动起名（RTSP 会去掉账号密码）。"""
+
+    spec: str
+    label: str = ''
+
+
+@dataclass(frozen=True, slots=True)
 class ChannelConfig:
     name: str
     label: str
     source: str
-    #: 调试栏下拉里的候选视频源（第一个是当前用的 ``source``）。
-    sources: tuple[str, ...]
+    #: 下拉里的候选（第一项是当前 ``source``）。字符串或 ``{spec, label}`` 都行。
+    sources: tuple[SourceChoice, ...]
     stall_s: float = 5.0
     reconnect_initial_s: float = 1.0
     reconnect_max_s: float = 30.0
@@ -118,6 +126,34 @@ def _roi(value: Any, where: str) -> tuple[tuple[float, float], ...] | None:
     return tuple(result)
 
 
+def _source_choice(value: Any, where: str) -> SourceChoice:
+    """``file:a.mp4`` 或 ``{spec: file:a.mp4, label: 录像 1}``。"""
+
+    if isinstance(value, str):
+        if not value.strip():
+            raise ConfigError(f'{where} 不能是空字符串')
+        return SourceChoice(value.strip())
+    item = _mapping(value, where)
+    spec = item.get('spec', item.get('source'))
+    if not isinstance(spec, str) or not spec.strip():
+        raise ConfigError(f'{where} 要写 spec（视频源写法）')
+    label = item.get('label', '')
+    if not isinstance(label, str):
+        raise ConfigError(f'{where}.label 应为文字')
+    return SourceChoice(spec.strip(), label.strip())
+
+
+def _dedupe_sources(choices: list[SourceChoice]) -> tuple[SourceChoice, ...]:
+    """按写法去重，保留先出现的；后面同一条如果带了名字，补上名字。"""
+
+    ordered: dict[str, SourceChoice] = {}
+    for choice in choices:
+        current = ordered.get(choice.spec)
+        if current is None or (not current.label and choice.label):
+            ordered[choice.spec] = choice
+    return tuple(ordered.values())
+
+
 def load_config(path: str | Path) -> LiveConfig:
     path = Path(path).expanduser().resolve()
     if not path.is_file():
@@ -153,15 +189,18 @@ def load_config(path: str | Path) -> LiveConfig:
                 f'{where}.source 必须写（例如 synthetic: / file:samples/demo.mp4 / usb:0 / rtsp://… / hik:序列号）'
             )
         extra = item.get('sources', [])
-        if not isinstance(extra, list) or not all(isinstance(s, str) for s in extra):
-            raise ConfigError(f'{where}.sources 应为字符串列表')
+        if not isinstance(extra, list):
+            raise ConfigError(f'{where}.sources 应为列表')
+        choices = [_source_choice(source, f'{where}.source')]
+        for index, entry in enumerate(extra):
+            choices.append(_source_choice(entry, f'{where}.sources 第 {index + 1} 项'))
         reconnect = _mapping(item.get('reconnect'), f'{where}.reconnect')
         channels.append(
             ChannelConfig(
                 str(name),
                 str(item.get('label', name)),
                 source.strip(),
-                tuple(dict.fromkeys([source.strip(), *[s.strip() for s in extra]])),
+                _dedupe_sources(choices),
                 _number(item.get('stall_s', 5.0), f'{where}.stall_s', minimum=0.5),
                 _number(reconnect.get('initial_s', 1.0), f'{where}.reconnect.initial_s', minimum=0.1),
                 _number(reconnect.get('max_s', 30.0), f'{where}.reconnect.max_s', minimum=0.1),
@@ -226,6 +265,7 @@ __all__ = [
     'ConfigError',
     'EngineConfig',
     'LiveConfig',
+    'SourceChoice',
     'VIEWS',
     'deep_merge',
     'load_config',

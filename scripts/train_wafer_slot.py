@@ -1,0 +1,328 @@
+"""用你确认过的样张训练「槽口有没有圆片」，写出 ``models/wafer_slot.onnx``。
+
+在 onnx-gpu 环境里运行：
+
+    python scripts/train_wafer_slot.py
+
+``data/wafer_review`` 里两个文件夹是标准：空、有片。
+文件名里的槽号、录像和时间会回到原视频切出干净的槽口图。
+每个确认点前后最多 8 秒、并且更靠近同一类的帧也算这一类。
+离开确认点 0.12 秒以后，还要和当前模型判成同一类才收下，避免把已经变了状态的画面标进去。
+三段录像都参加训练。同一槽、同一类至少有 3 张确认图时，留出约四分之一做验收。
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from livesop.core.wafer_infer import CLASS_PRESENT, SlotPredictor  # noqa: E402
+from livesop.core.wafer_slots import INPUT_H, INPUT_W, crop_slots, load_layout  # noqa: E402
+
+REVIEW = ROOT / 'data' / 'wafer_review'
+VIDEOS = ROOT / 'data' / 'videos'
+MODEL = ROOT / 'models' / 'wafer_slot.onnx'
+EMPTY, PRESENT = 0, 1
+NAMES = ('空', '有片')
+CLASS_COUNT = 2
+RADIUS_S = 8.0
+NEAR_S = 0.5
+AGREE_ON = 0.65
+AGREE_OFF = 0.35
+
+_NAME = re.compile(r'槽(\d+)_(48秒|68秒|89秒)_(\d+(?:\.\d+)?)秒\.jpg')
+
+
+def video_of(tag: str) -> Path:
+    prefix = {'48秒': '705', '68秒': 'd765', '89秒': '7713'}[tag]
+    matches = sorted(VIDEOS.glob(f'{prefix}*.mp4'))
+    if not matches:
+        raise FileNotFoundError(f'找不到 {tag} 的录像')
+    return matches[0]
+
+
+def confirmed() -> list[dict]:
+    """读你放进三个文件夹里的文件名。待定不参加训练。"""
+
+    seeds = []
+    for label, folder in ((EMPTY, '空'), (PRESENT, '有片')):
+        for path in sorted((REVIEW / folder).glob('*.jpg')):
+            match = _NAME.fullmatch(path.name)
+            if match is None:
+                raise ValueError(f'认不出文件名：{path.name}')
+            slot, tag, stamp = match.groups()
+            seeds.append({'slot': int(slot) - 1, 'tag': tag, 'time': float(stamp), 'label': label})
+    if not seeds:
+        raise FileNotFoundError(f'{REVIEW} 里没有确认过的图片')
+    return seeds
+
+
+def _nearest(seeds: list[dict], moment: float) -> tuple[dict, float]:
+    chosen = min(seeds, key=lambda seed: abs(seed['time'] - moment))
+    return chosen, abs(chosen['time'] - moment)
+
+
+def validation_seeds(seeds: list[dict]) -> set[int]:
+    """同一槽、同一类够多时才留出验收，避免某个槽的有片一张都没学到。"""
+
+    rng = np.random.default_rng(0)
+    grouped: dict[tuple[int, int], list[int]] = {}
+    for index, seed in enumerate(seeds):
+        grouped.setdefault((seed['label'], seed['slot']), []).append(index)
+    held: set[int] = set()
+    for indexes in grouped.values():
+        if len(indexes) < 3:
+            continue
+        count = max(1, len(indexes) // 4)
+        held.update(int(item) for item in rng.choice(indexes, size=count, replace=False))
+    return held
+
+
+def collect(seeds: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """按确认点把附近帧切成槽口图。返回图像、标签、是否验收、槽号。"""
+
+    held = validation_seeds(seeds)
+    for index, seed in enumerate(seeds):
+        seed['val'] = index in held
+    images: list[np.ndarray] = []
+    labels: list[int] = []
+    val_flags: list[bool] = []
+    slots: list[int] = []
+    grouped: dict[tuple[str, int], list[dict]] = {}
+    for seed in seeds:
+        grouped.setdefault((seed['tag'], seed['slot']), []).append(seed)
+    predictor = SlotPredictor(slots=load_layout().normalized())
+    slot_boxes = predictor.slots
+
+    for tag in ('48秒', '68秒', '89秒'):
+        capture = cv2.VideoCapture(str(video_of(tag)))
+        fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
+        index = 0
+        added = 0
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            if index % 2 == 0:
+                moment = index / fps
+                crops = crop_slots(frame, slot_boxes)
+                probs = predictor(frame)
+                for slot in range(8):
+                    group = grouped.get((tag, slot))
+                    if not group:
+                        continue
+                    seed, distance = _nearest(group, moment)
+                    if distance > RADIUS_S:
+                        continue
+                    others = [item for item in group if item['label'] != seed['label']]
+                    if others and min(abs(item['time'] - moment) for item in others) <= distance:
+                        continue
+                    if others and min(abs(item['time'] - seed['time']) for item in others) < NEAR_S and distance > 0.08:
+                        continue
+                    present_p = float(probs[slot, CLASS_PRESENT])
+                    if distance > 0.12 and not _agrees(seed['label'], present_p):
+                        continue
+                    rgb = crops[slot][..., ::-1].astype(np.float32) / 255.0
+                    images.append(np.transpose(rgb, (2, 0, 1)))
+                    labels.append(seed['label'])
+                    val_flags.append(bool(seed['val']))
+                    slots.append(slot)
+                    added += 1
+            index += 1
+        capture.release()
+        print(f'{tag} 补了 {added} 张')
+
+    return (
+        np.stack(images).astype(np.float32),
+        np.array(labels, np.int64),
+        np.array(val_flags),
+        np.array(slots, np.int64),
+    )
+
+
+def _agrees(label: int, present_p: float) -> bool:
+    if label == PRESENT:
+        return present_p >= AGREE_ON
+    return present_p <= AGREE_OFF
+
+
+def balance(images: np.ndarray, labels: np.ndarray, slots: np.ndarray, target: int) -> tuple[np.ndarray, np.ndarray]:
+    """两类数量拉齐，并且尽量每个槽口都有份。"""
+
+    rng = np.random.default_rng(0)
+    chosen: list[int] = []
+    for kind in range(CLASS_COUNT):
+        index = np.flatnonzero(labels == kind)
+        if len(index) == 0:
+            continue
+        by_slot: dict[int, list[int]] = {}
+        for item in index.tolist():
+            by_slot.setdefault(int(slots[item]), []).append(item)
+        share = max(1, target // len(by_slot))
+        picked: list[int] = []
+        for ids in by_slot.values():
+            picked.extend(rng.choice(ids, size=share, replace=len(ids) < share).tolist())
+        if len(picked) < target:
+            picked.extend(rng.choice(index, size=target - len(picked), replace=True).tolist())
+        chosen.extend(picked[:target])
+    picked_index = np.array(chosen, dtype=int)
+    return images[picked_index], labels[picked_index]
+
+
+class Crops(Dataset):
+    def __init__(self, images: np.ndarray, labels: np.ndarray, augment: bool) -> None:
+        self.images = images
+        self.labels = labels
+        self.augment = augment
+
+    def __len__(self) -> int:
+        return len(self.labels)
+
+    def __getitem__(self, index: int):
+        image = self.images[index].copy()
+        if self.augment:
+            image = image * random.uniform(0.75, 1.25) + random.uniform(-0.08, 0.08)
+            if random.random() < 0.5:
+                image = image + np.random.normal(0, 0.02, image.shape).astype(np.float32)
+            shift_x = random.randint(-3, 3)
+            shift_y = random.randint(-2, 2)
+            if shift_x:
+                image = np.roll(image, shift_x, axis=2)
+            if shift_y:
+                image = np.roll(image, shift_y, axis=1)
+            image = np.clip(image, 0, 1)
+        return torch.from_numpy(np.ascontiguousarray(image)), int(self.labels[index])
+
+
+class SlotNet(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 16, 3, padding=1),
+            nn.BatchNorm2d(16),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(16, 32, 3, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(32, 64, 3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d((4, 3)),
+        )
+        self.fc = nn.Linear(64 * 4 * 3, CLASS_COUNT)
+
+    def forward(self, crop: torch.Tensor) -> torch.Tensor:
+        return self.fc(self.features(crop).flatten(1))
+
+
+def run_epoch(model, loader, criterion, device, optimizer=None) -> tuple[float, float]:
+    training = optimizer is not None
+    model.train(training)
+    correct = 0
+    total = 0
+    loss_sum = 0.0
+    for images, labels in loader:
+        images, labels = images.to(device), labels.to(device)
+        if training:
+            optimizer.zero_grad()
+        logits = model(images)
+        loss = criterion(logits, labels)
+        if training:
+            loss.backward()
+            optimizer.step()
+        loss_sum += float(loss.detach()) * len(labels)
+        correct += int((logits.argmax(1) == labels).sum())
+        total += len(labels)
+    return loss_sum / max(total, 1), correct / max(total, 1)
+
+
+def recalls(guessed: np.ndarray, truth: np.ndarray) -> list[float]:
+    scores = []
+    for kind in range(CLASS_COUNT):
+        chosen = truth == kind
+        scores.append(float((guessed[chosen] == kind).mean()) if chosen.any() else 0.0)
+    return scores
+
+
+def main() -> None:
+    random.seed(0)
+    np.random.seed(0)
+    torch.manual_seed(0)
+    seeds = confirmed()
+    counts = [sum(seed['label'] == kind for seed in seeds) for kind in range(CLASS_COUNT)]
+    print('确认', dict(zip(NAMES, counts, strict=True)))
+    images, labels, hold, slots = collect(seeds)
+    print('切图', len(labels), dict(zip(NAMES, np.bincount(labels, minlength=CLASS_COUNT).tolist(), strict=True)))
+
+    train_labels_all = labels[~hold]
+    class_size = np.bincount(train_labels_all, minlength=CLASS_COUNT)
+    target = int(min(1500, class_size.min() if class_size.min() else 0))
+    train_images, train_labels = balance(images[~hold], train_labels_all, slots[~hold], target)
+    val_images, val_labels = images[hold], labels[hold]
+    print(f'训练 {len(train_labels)}，验收 {len(val_labels)}')
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print('设备', device)
+    model = SlotNet().to(device)
+    class_counts = np.bincount(train_labels, minlength=CLASS_COUNT).astype(np.float32)
+    weights = torch.tensor(class_counts.sum() / np.maximum(class_counts, 1), device=device)
+    criterion = nn.CrossEntropyLoss(weights)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    train_loader = DataLoader(Crops(train_images, train_labels, True), batch_size=64, shuffle=True)
+    val_loader = DataLoader(Crops(val_images, val_labels, False), batch_size=128)
+
+    best_score = -1.0
+    best_state = None
+    for epoch in range(1, 21):
+        train_loss, train_acc = run_epoch(model, train_loader, criterion, device, optimizer)
+        val_loss, val_acc = run_epoch(model, val_loader, criterion, device)
+        with torch.no_grad():
+            guessed = model(torch.from_numpy(val_images).to(device)).argmax(1).cpu().numpy()
+        score = recalls(guessed, val_labels)
+        weakest = min(score)
+        print(
+            f'第 {epoch:02d} 轮  训练 {train_acc:.3f}  验收 {val_acc:.3f}  '
+            f'空 {score[0]:.3f}  有片 {score[1]:.3f}  '
+            f'损失 {train_loss:.3f}/{val_loss:.3f}'
+        )
+        if weakest > best_score:
+            best_score = weakest
+            best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+    assert best_state is not None
+    model.load_state_dict(best_state)
+    model.eval()
+    with torch.no_grad():
+        predicted = model(torch.from_numpy(val_images).to(device)).argmax(1).cpu().numpy()
+    final = recalls(predicted, val_labels)
+    for kind, name in enumerate(NAMES):
+        chosen = int((val_labels == kind).sum())
+        print(f'验收 {name} 召回 {final[kind]:.3f}（{chosen}）')
+    MODEL.parent.mkdir(parents=True, exist_ok=True)
+    torch.onnx.export(
+        model.cpu(),
+        torch.zeros(1, 3, INPUT_H, INPUT_W),
+        str(MODEL),
+        input_names=['crop'],
+        output_names=['logits'],
+        dynamic_axes={'crop': {0: 'n'}, 'logits': {0: 'n'}},
+        opset_version=17,
+        dynamo=False,
+    )
+    print(f'模型已写入 {MODEL}，两类里较差的召回 {best_score:.3f}')
+
+
+if __name__ == '__main__':
+    main()

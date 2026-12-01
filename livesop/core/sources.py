@@ -372,6 +372,20 @@ def describe_source(spec: str) -> str:
         return mask_url(spec)
 
 
+def menu_label(spec: str, label: str = '') -> str:
+    """下拉里给人看的名字。自定义名字优先；RTSP 固定叫「实时监控」，地址里的账号密码不出现。"""
+
+    if label.strip():
+        return label.strip()
+    if spec.lower().startswith(('rtsp://', 'rtsps://')):
+        shown = mask_url(spec)
+        host = shown.split('@')[-1]
+        if '://' in host:
+            host = host.split('://', 1)[1]
+        return f'实时监控 · {host}'
+    return describe_source(spec)
+
+
 __all__ = [
     'FileLoopSource',
     'FramePacket',
@@ -385,6 +399,7 @@ __all__ = [
     'UsbSource',
     'describe_source',
     'mask_url',
+    'menu_label',
     'parse_source',
     'synthetic_hand_position',
 ]

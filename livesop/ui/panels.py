@@ -333,6 +333,7 @@ class DebugBar(QWidget):
         layout.addWidget(self.engine_label)
         layout.addWidget(self.detail_label)
         self._channel: str | None = None
+        self._wanted: str | None = None
 
     def _switch(self) -> None:
         index = self.sources.currentIndex()
@@ -343,19 +344,37 @@ class DebugBar(QWidget):
             self._say(f'先把地址里的“{CREDENTIALS_PLACEHOLDER}”换成摄像机的账号密码，再点切换')
             return
         if spec:
+            self._wanted = spec
             self.switch_source.emit(spec)
 
     def _picked(self, index: int) -> None:
-        """选中要填账号密码的网络摄像机：把地址模板放进输入框、选中占位，直接打字就替换掉。"""
+        """选中下拉里的一项就切换。要填账号密码的模板先放进输入框，不直接连。"""
 
         spec = self.sources.itemData(index) if index >= 0 else None
-        if not spec or CREDENTIALS_PLACEHOLDER not in spec:
+        if not spec:
+            return
+        if CREDENTIALS_PLACEHOLDER not in spec:
+            self._wanted = spec
+            self.switch_source.emit(spec)
             return
         editor = self.sources.lineEdit()
         editor.setText(spec)
         start = spec.index(CREDENTIALS_PLACEHOLDER)
         editor.setSelection(start, len(CREDENTIALS_PLACEHOLDER))
         editor.setFocus()
+
+    def _select_spec(self, spec: str | None) -> None:
+        """让下拉框停在正在用的那一项。弹出列表时不动，免得把人手上的选择冲掉。"""
+
+        if not spec or self.sources.view().isVisible():
+            return
+        if self._wanted and self._wanted != spec:
+            spec = self._wanted
+        elif self._wanted == spec:
+            self._wanted = None
+        index = self.sources.findData(spec)
+        if index >= 0 and index != self.sources.currentIndex():
+            self.sources.setCurrentIndex(index)
 
     def _say(self, text: str) -> None:
         self.search_label.setText(text)
@@ -404,10 +423,12 @@ class DebugBar(QWidget):
     def show_channel(self, channel: dict[str, Any]) -> None:
         if channel['name'] != self._channel:
             self._channel = channel['name']
+            self._wanted = None
             self.sources.clear()
             for spec, label in channel['sources']:
                 self.sources.addItem(label, spec)
             self._add_found()
+        self._select_spec(channel.get('spec'))
         self.engine_label.setText(f'引擎：{channel["engine"]}')
         detail = channel['detail'] or f'重连 {channel["reconnects"]} 次 · 引擎异常 {channel["engine_errors"]} 次'
         self.detail_label.setText(detail)

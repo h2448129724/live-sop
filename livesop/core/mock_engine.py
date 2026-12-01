@@ -17,6 +17,7 @@ from .engine import AlarmEvent, EngineContext, SopEngineBase
 from .overlay import Box, Overlay, Polygon, point_in_polygon
 from .sop import SopEvent, SopMachine, StepState
 from .sources import FramePacket
+from .wafer import WaferEngine
 
 #: 橙色手套的 HSV 范围（OpenCV：H 0–180）。
 GLOVE_LOWER = (5, 150, 150)
@@ -139,7 +140,7 @@ class MockInspectionEngine(SopEngineBase):
         return tuple(overlays), hud, events, alarms
 
 
-ENGINES = {'mock': MockInspectionEngine}
+ENGINES = {'mock': MockInspectionEngine, 'wafer': WaferEngine}
 
 
 def create_engine(kind: str):
@@ -149,4 +150,4 @@ def create_engine(kind: str):
         raise ValueError(f'不认识的引擎 {kind!r}，可用：{sorted(ENGINES)}') from None
 
 
-__all__ = ['ENGINES', 'MockInspectionEngine', 'create_engine', 'find_glove']
+__all__ = ['ENGINES', 'MockInspectionEngine', 'WaferEngine', 'create_engine', 'find_glove']

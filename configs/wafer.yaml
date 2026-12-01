@@ -1,0 +1,47 @@
+# 出片工位：8 个槽口同时有圆片才算第一步通过。棒子要等片都出来才下去。
+#   python main.py configs/wafer.yaml
+# 顶栏「视频源」可以在实时监控和下面几段录像之间切，选中即切换。
+# 这台机器的 RTSP 账号写在同目录的 wafer.local.yaml（不进仓库），会盖掉下面的 source。
+# 槽口有没有片由 models/wafer_slot.onnx 判断（scripts/train_wafer_slot.py，用 onnx-gpu 环境训练）。
+title: 出片检查
+view: workbench
+display_fps: 25
+
+channels:
+  main:
+    label: 出片工位
+    source: "file:data/videos/705efc5a8ab11632b3da2fe6057ba8b1.mp4"
+    sources:
+      - {spec: "file:data/videos/705efc5a8ab11632b3da2fe6057ba8b1.mp4", label: "录像 · 48秒"}
+      - {spec: "file:data/videos/d765b240921f90e05474ae40e3ecc9bd.mp4", label: "录像 · 68秒"}
+      - {spec: "file:data/videos/7713fa0dcf9f25cde665f4756b7a02d1.mp4", label: "录像 · 89秒"}
+    stall_s: 5
+    reconnect: {initial_s: 1, max_s: 30}
+
+engine:
+  kind: wafer
+  params:
+    stable_s: 0.4      # 8 个槽口都有片，并稳住这么久，才判通过
+    # 锚点按 1280×720 来写：(中心 x, 槽顶 y)。实时画面只是按比例缩放时不用改。
+    # 取景变了（裁切、放大）才改锚点。box 是 [左右半宽, 槽顶往上, 槽顶往下]。
+    frame: [1280, 720]
+    box: [18, 4, 48]
+    anchors:
+      - [303, 494]   # 槽1
+      - [390, 494]   # 槽2
+      - [479, 498]   # 槽3
+      - [578, 500]   # 槽4
+      - [676, 498]   # 槽5
+      - [772, 498]   # 槽6
+      - [863, 500]   # 槽7
+      - [948, 496]   # 槽8
+
+sop:
+  cycle_timeout_s: 180
+  steps:
+    - {name: eject, label: 出片, timeout_s: 90}
+
+alarms:
+  max_entries: 200
+  throttle_s: 10
+  directory: alarms

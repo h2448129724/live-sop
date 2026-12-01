@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from livesop.core.config import ConfigError, load_config
+from livesop.core.config import ConfigError, SourceChoice, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,7 +23,7 @@ sop:
 """
 
 
-@pytest.mark.parametrize('name', ['demo.yaml', 'demo-grid.yaml'])
+@pytest.mark.parametrize('name', ['demo.yaml', 'demo-grid.yaml', 'wafer.yaml'])
 def test_shipped_configs_load(name):
     config = load_config(ROOT / 'configs' / name)
     assert config.channels and config.steps
@@ -36,7 +36,7 @@ def test_minimal_config_defaults(tmp_path):
     assert config.steps[0].roi == ((0.1, 0.1), (0.5, 0.1), (0.5, 0.5), (0.1, 0.5))
     assert config.steps[1].label == 'b' and len(config.steps[1].roi) == 3
     assert config.alarms.directory == tmp_path / 'data' / 'alarms'
-    assert config.channels[0].sources == ('synthetic:',)
+    assert config.channels[0].sources == (SourceChoice('synthetic:'),)
 
 
 def test_local_override_is_merged(tmp_path):
@@ -44,6 +44,25 @@ def test_local_override_is_merged(tmp_path):
     write(tmp_path / 'configs' / 'x.local.yaml', 'channels: {main: {source: "rtsp://u:p@h/s"}}\n')
     config = load_config(path)
     assert config.channels[0].source == 'rtsp://u:p@h/s'
+    assert config.channels[0].sources[0] == SourceChoice('rtsp://u:p@h/s')
+
+
+def test_source_list_keeps_labels_and_custom_name(tmp_path):
+    text = """
+channels:
+  main:
+    source: "file:a.mp4"
+    sources:
+      - {spec: "file:a.mp4", label: "录像 · 48秒"}
+      - "file:b.mp4"
+sop:
+  steps: [{name: a}]
+"""
+    config = load_config(write(tmp_path / 'configs' / 'x.yaml', text))
+    assert config.channels[0].sources == (
+        SourceChoice('file:a.mp4', '录像 · 48秒'),
+        SourceChoice('file:b.mp4'),
+    )
 
 
 @pytest.mark.parametrize(

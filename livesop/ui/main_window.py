@@ -106,6 +106,17 @@ class MainWindow(QMainWindow):
         self.channel_box.currentIndexChanged.connect(lambda _i: self.set_focus(self.channel_box.currentData()))
         self.channel_box.setVisible(len(self._names) > 1)
         top.addWidget(self.channel_box)
+        source_label = QLabel('视频源')
+        source_label.setObjectName('muted')
+        top.addWidget(source_label)
+        self.source_box = QComboBox()
+        self.source_box.setMinimumContentsLength(22)
+        self.source_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.source_box.setToolTip('实时监控或本地录像，选中即切换')
+        self.source_box.activated.connect(self._on_source_picked)
+        self._source_specs: tuple[str, ...] = ()
+        self._wanted_source: str | None = None
+        top.addWidget(self.source_box)
         top.addStretch(1)
         self.mode_group = QButtonGroup(self)
         self.mode_buttons: dict[str, QPushButton] = {}
@@ -208,6 +219,7 @@ class MainWindow(QMainWindow):
         if not name or name == self._focus:
             return
         self._focus = name
+        self._wanted_source = None
         self.canvas.clear_image()
         self.canvas.set_result((), 0)
         self._result_seq.pop(id(self.canvas), None)
@@ -263,6 +275,7 @@ class MainWindow(QMainWindow):
         view = self.host.view()
         channels = {channel['name']: channel for channel in view['channels']}
         focus = channels[self._focus]
+        self._show_sources(focus)
 
         if self._view != 'grid':
             self.monitor_title.setText(f'实时监控 · {focus["label"]}')
@@ -300,6 +313,34 @@ class MainWindow(QMainWindow):
             f'已运行 {uptime // 3600:02d}:{uptime % 3600 // 60:02d}:{uptime % 60:02d} · '
             f'{len(channels)} 路 · 告警待确认 {counts.get("new", 0)}'
         )
+
+    def _show_sources(self, channel: dict) -> None:
+        specs = tuple(spec for spec, _label in channel['sources'])
+        if specs != self._source_specs:
+            self._source_specs = specs
+            self.source_box.blockSignals(True)
+            self.source_box.clear()
+            for spec, label in channel['sources']:
+                self.source_box.addItem(label, spec)
+            self.source_box.blockSignals(False)
+        if self.source_box.view().isVisible():
+            return
+        spec = channel['spec']
+        if self._wanted_source and self._wanted_source != spec:
+            spec = self._wanted_source
+        elif self._wanted_source == spec:
+            self._wanted_source = None
+        index = self.source_box.findData(spec)
+        if index >= 0 and index != self.source_box.currentIndex():
+            self.source_box.blockSignals(True)
+            self.source_box.setCurrentIndex(index)
+            self.source_box.blockSignals(False)
+
+    def _on_source_picked(self, index: int) -> None:
+        spec = self.source_box.itemData(index)
+        if spec:
+            self._wanted_source = spec
+            self.host.switch_source(self._focus, spec)
 
     def _apply_hud(self, canvas: VideoCanvas, channel: dict) -> None:
         latency = channel['latency_ms']

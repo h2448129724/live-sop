@@ -17,7 +17,7 @@ from .channel import LiveChannel
 from .config import LiveConfig
 from .engine import EngineResult
 from .reader import StreamState
-from .sources import FramePacket, describe_source
+from .sources import FramePacket, menu_label
 
 logger = logging.getLogger('livesop.host')
 
@@ -177,7 +177,7 @@ class LiveHost:
             'detail': stream.detail,
             'source': stream.source_label,
             'spec': stream.spec,
-            'sources': [(spec, describe_source(spec)) for spec in channel.config.sources],
+            'sources': [(choice.spec, menu_label(choice.spec, choice.label)) for choice in channel.config.sources],
             'read_fps': stream.fps,
             'infer_fps': status.infer_fps,
             'dropped': status.dropped,

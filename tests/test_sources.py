@@ -11,6 +11,7 @@ from livesop.core.sources import (
     UsbSource,
     describe_source,
     mask_url,
+    menu_label,
     parse_source,
 )
 
@@ -41,6 +42,13 @@ def test_parse_source_rejects_bad_specs(spec):
 def test_describe_source_never_leaks_password():
     assert 'secret' not in describe_source('rtsp://admin:secret@host/x')
     assert 'secret' not in describe_source('weird://admin:secret@host/x')
+
+
+def test_menu_label_names_rtsp_without_password():
+    label = menu_label('rtsp://admin:p.ass@192.168.1.64:554/Streaming/Channels/101')
+    assert label.startswith('实时监控 · 192.168.1.64')
+    assert 'admin' not in label and 'p.ass' not in label
+    assert menu_label('file:a.mp4', '录像 · 48秒') == '录像 · 48秒'
 
 
 def test_synthetic_source_produces_bgr_frames():

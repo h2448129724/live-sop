@@ -28,7 +28,7 @@ def channel(**sop):
     base = {
         'steps': [{'label': '出片'}],
         'step_index': 0,
-        'done': False,
+        'idle': False,
         'halted': False,
         'paused': False,
         'cycle_elapsed': 4.2,
@@ -68,11 +68,17 @@ def test_normal_strip(app):
     assert strip.segments.height() == 72
 
 
+def test_idle_between_cycles(app):
+    strip = SopStrip()
+    strip.show_channel(channel(idle=True, step_index=None))
+    assert strip.mode == 'normal'
+    assert (strip.step_hint.text(), strip.step_name.text()) == ('等下一轮', '等出片')
+    assert strip.time_left.text() == '两轮之间不计时' and strip.time_bar.elapsed == 0
+    assert strip.time_right.text() == '标准 6.5 s'
+
+
 def test_banners(app):
     strip = SopStrip()
-    strip.show_channel(channel(done=True, step_index=None))
-    assert strip.mode == 'banner' and strip.banner_title.text() == '出片完成 · 6.2 s'
-    assert strip.release_button.isHidden()
     strip.show_channel(channel(halted=True, halt_text='出片 超时', halt_reason='超过 90 秒', halt_tone='warn'))
     assert strip.banner_title.text() == '出片 超时' and strip.banner_note.text() == '超过 90 秒'
     assert not strip.release_button.isHidden() and not strip.reset_button.isHidden()

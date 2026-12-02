@@ -4,10 +4,14 @@
 等操作员“消音放行”（这一步记为人工放行，继续下一步）或“复位”（放弃这个节拍，从第一步重来）。
 最后一步结束时节拍结束：全部 PASS 才是 PASS，否则是 NG；随即开始下一个节拍。
 
+``hold=False``：NG / 超时不停住，照样记下（这一步记 NG / 超时、报警），直接进下一步，节拍记 NG。
+适合判定还在调的阶段：先只报警、不要人工介入。
+
 ``pause`` / ``resume``：视频断开期间暂停计时（步骤用时、节拍用时、超时都不走），恢复后接着算。
 
-``auto_next=False``：节拍结束后不马上开始下一个，停在“已完成”（``done``），等引擎看到现场复位了再调 ``next_cycle``。
-这样下一个节拍从现场真正准备好时开始计时（例如出片检查：片被拿走、槽口空出来）。
+``auto_next=False``：节拍由引擎按现场开始。开机和每个节拍结束后都停在“空闲”（``idle``），
+等引擎看到现场开始了再调 ``next_cycle``（例如出片检查：片出来了才开始，全部取走才结束，中间的空档不算）。
+空闲时不计时、不超时；复位也回到空闲。
 
 状态机属于平台、不属于引擎：引擎只回答“这一帧看到了什么”，然后调用 ``pass_current`` / ``fail_current`` 推进；
 Mock 引擎与以后的真引擎共用同一套步骤规则。只在推理线程里使用，不加锁。
@@ -113,8 +117,8 @@ class SopView:
     failed: int
     #: 计时暂停中（视频断开）。
     paused: bool = False
-    #: 节拍已结束，等引擎开始下一个（``auto_next=False`` 时）。
-    done: bool = False
+    #: 两个节拍之间，等引擎开始下一个（``auto_next=False`` 时）。
+    idle: bool = False
 
     @property
     def signature(self) -> tuple:
@@ -122,7 +126,7 @@ class SopView:
 
         last = self.last_cycle.index if self.last_cycle else 0
         steps = tuple(step.state for step in self.steps)
-        return self.cycle_index, self.current, self.halted, steps, last, self.paused, self.done
+        return self.cycle_index, self.current, self.halted, steps, last, self.paused, self.idle
 
 
 class SopMachine:
@@ -134,6 +138,7 @@ class SopMachine:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         auto_next: bool = True,
+        hold: bool = True,
     ) -> None:
         if not steps:
             raise ValueError('SOP 至少要有一个步骤')
@@ -160,6 +165,7 @@ class SopMachine:
         self._paused_at: float | None = None
         self._paused_total = 0.0
         self.auto_next = auto_next
+        self.hold = hold
         self._done = False
         self._cycle_ended = 0.0
 
@@ -193,8 +199,10 @@ class SopMachine:
         return self.steps[self._current] if self._started and not self._done else None
 
     @property
-    def done(self) -> bool:
-        return self._done
+    def idle(self) -> bool:
+        """两个节拍之间（``auto_next=False``）：开机后还没开始，或上一个已结束、下一个还没开始。"""
+
+        return not self.auto_next and (not self._started or self._done)
 
     @property
     def halted(self) -> bool:
@@ -204,7 +212,7 @@ class SopMachine:
         now = self._now()
         if not self._started:
             pending = tuple(StepView(s.name, s.label, StepState.PENDING, None, s.timeout_s) for s in self.steps)
-            return SopView(pending, 0, 0.0, None, False, self._last, self._passed, self._failed, self.paused)
+            return SopView(pending, 0, 0.0, None, False, self._last, self._passed, self._failed, self.paused, self.idle)
         end = self._cycle_ended if self._done else now
         return SopView(
             self._step_views(now),
@@ -241,7 +249,7 @@ class SopMachine:
         """检查超时（步骤超时、节拍超时）；没开始就开始第一个节拍。"""
 
         if not self._started:
-            return self.start()
+            return [] if self.idle else self.start()
         if self._halted or self._done:
             return []
         now = self._now()
@@ -254,6 +262,8 @@ class SopMachine:
         return []
 
     def pass_current(self, reason: str = '') -> list[SopEvent]:
+        if self.idle:
+            return []
         if not self._started:
             self.start()
         if self._halted or self._done:
@@ -266,6 +276,8 @@ class SopMachine:
         return [SopEvent('step_passed', spec.name, spec.label, reason), *self._advance(now)]
 
     def fail_current(self, reason: str) -> list[SopEvent]:
+        if self.idle:
+            return []
         if not self._started:
             self.start()
         if self._halted or self._done:
@@ -273,6 +285,8 @@ class SopMachine:
         return self._halt(StepState.NG, reason, self._now())
 
     def timeout_current(self, reason: str = '手动注入超时') -> list[SopEvent]:
+        if self.idle:
+            return []
         if not self._started:
             self.start()
         if self._halted or self._done:
@@ -291,17 +305,31 @@ class SopMachine:
         return [SopEvent('step_released', spec.name, spec.label, self._reasons[self._current]), *self._advance(now)]
 
     def next_cycle(self) -> list[SopEvent]:
-        """``auto_next=False`` 时由引擎调用：现场复位了，开始下一个节拍。不在“已完成”时什么也不做。"""
+        """``auto_next=False`` 时由引擎调用：现场开始了，开始一个节拍。不在空闲时什么也不做。"""
 
-        if not self._done:
+        if not self.idle:
             return []
+        self._started = True
         return self._new_cycle(self._now())
 
     def reset(self) -> list[SopEvent]:
-        """复位：放弃当前节拍（不计入 PASS / NG），从第一步重新开始。"""
+        """复位：放弃当前节拍（不计入 PASS / NG），从第一步重新开始；``auto_next=False`` 时回到空闲。"""
 
+        if self.idle:
+            return []
         if not self._started:
             return self.start()
+        if not self.auto_next:
+            now = self._now()
+            self._states = [StepState.PENDING] * len(self.steps)
+            self._begin = [None] * len(self.steps)
+            self._end = [None] * len(self.steps)
+            self._reasons = [''] * len(self.steps)
+            self._halted = False
+            self._done = True
+            self._cycle_ended = now
+            self._cycle_started = now
+            return [SopEvent('cycle_reset')]
         return [SopEvent('cycle_reset'), *self._new_cycle(self._now())]
 
     # ------------------------------------------------------------------ 内部
@@ -332,9 +360,12 @@ class SopMachine:
         self._states[self._current] = state
         self._reasons[self._current] = reason
         self._end[self._current] = now
-        self._halted = True
         kind = 'step_failed' if state == StepState.NG else 'step_timeout'
-        return [SopEvent(kind, spec.name, spec.label, reason)]
+        event = SopEvent(kind, spec.name, spec.label, reason)
+        if not self.hold:  # 不停住：记下，接着走
+            return [event, *self._advance(now)]
+        self._halted = True
+        return [event]
 
     def _advance(self, now: float) -> list[SopEvent]:
         if self._current + 1 < len(self.steps):

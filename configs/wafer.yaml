@@ -1,4 +1,4 @@
-# 出片工位：8 个槽口同时有圆片才算第一步通过。棒子要等片都出来才下去。
+# 出片工位：一个节拍 = 出片（8 个槽口都出现过片）→ 取片（8 个槽口全空）。
 #   python main.py configs/wafer.yaml
 # 顶栏「视频源」可以在实时监控和下面几段录像之间切，选中即切换。
 # 这台机器的 RTSP 账号写在同目录的 wafer.local.yaml（不进仓库），会盖掉下面的 source。
@@ -21,7 +21,8 @@ channels:
 engine:
   kind: wafer
   params:
-    stable_s: 0.4      # 8 个槽口都有片，并稳住这么久，才判通过
+    fill_window_s: 1.5 # 第一片露头后这么久内 8 个槽口都要出现过片，否则「出片缺 x 号」
+    refill_n: 3        # 没取空时这么多个槽口一起冒出片，算又出片了（新节拍）
     # 锚点按 1280×720 来写：(中心 x, 槽顶 y)。实时画面只是按比例缩放时不用改。
     # 取景变了（裁切、放大）才改锚点。box 是 [左右半宽, 槽顶往上, 槽顶往下]。
     frame: [1280, 720]
@@ -37,9 +38,11 @@ engine:
       - [948, 496]   # 槽8
 
 sop:
-  cycle_timeout_s: 180
+  cycle_timeout_s: 120
+  hold_on_ng: false   # 出片缺片只报警、记 NG，自动进下一轮；精度稳定后改 true，停住等人工放行 / 复位
   steps:
-    - {name: eject, label: 出片, timeout_s: 90}
+    - {name: eject, label: 出片, timeout_s: 10}   # 引擎在 fill_window_s 到时自己判，这里只兜底
+    - {name: pick, label: 取片, timeout_s: 60}
 
 alarms:
   max_entries: 200

@@ -4,7 +4,8 @@
   工程调试里格子下沿显示引擎给的小字（有片概率）。
 * 用时条：本节拍用时和“标准”比（最近 PASS 节拍用时的中位数）。满格 = 标准的两倍（不超过超时），标准线在中间；
   没到标准蓝，过了标准黄，到超时的八成红。还没有标准时按超时画，不画标准线。
-* 横幅：本轮完成（绿，等现场复位后自动开始下一轮）、停住（NG / 超时，带“消音放行”“复位”）、没有画面。
+* 两个节拍之间（空闲，例如出片检查等出片）：照常显示格子，步骤处写“等出片”，用时条空着、不计时。
+* 横幅：停住（NG / 超时，带“消音放行”“复位”）、没有画面。
 * 看板用大号（``set_large``）：格子、字都放大，给远处看。
 
 只摆宿主视图里现成的数据，不做判断。
@@ -269,11 +270,15 @@ class SopStrip(QFrame):
         sop = channel['sop']
         steps = sop['steps']
         index = sop['step_index']
-        if index is None and steps:
-            index = len(steps) - 1 if sop['done'] else 0
+        if index is None:
+            index = 0
         label = steps[index]['label'] if steps else '—'
-        self.step_hint.setText(f'第 {index + 1} / {len(steps)} 步' if len(steps) > 1 else '第 1 步')
-        self.step_name.setText(label)
+        if sop['idle']:
+            self.step_hint.setText('等下一轮')
+            self.step_name.setText(f'等{label}')
+        else:
+            self.step_hint.setText(f'第 {index + 1} / {len(steps)} 步' if len(steps) > 1 else '第 1 步')
+            self.step_name.setText(label)
 
         if channel['state'] != 'connected':
             self._show_banner(
@@ -285,13 +290,6 @@ class SopStrip(QFrame):
             )
         elif sop['halted']:
             self._show_banner(sop['halt_text'], sop['halt_reason'], sop['halt_tone'], buttons=True)
-        elif sop['done']:
-            whole = label if len(steps) == 1 else '本轮'
-            if sop['last_verdict'] == 'PASS':
-                title, tone = f'{whole}完成 · {sop["last_duration"]:.1f} s', 'ok'
-            else:
-                title, tone = f'{whole} {sop["last_verdict"]}（已放行）· {sop["last_duration"]:.1f} s', 'ng'
-            self._show_banner(title, '现场复位后自动开始下一轮', tone, buttons=False)
         else:
             self._show_normal(channel)
 
@@ -315,12 +313,14 @@ class SopStrip(QFrame):
         self.segments.setVisible(bool(channel['indicators']))
         self.segments.set_items(channel['indicators'], detail=self._detail, large=self._large)
         elapsed, standard, timeout = sop['cycle_elapsed'], sop['standard'], sop['timeout']
+        if sop['idle']:  # 两轮之间：不计时
+            elapsed = 0.0
         self.time_bar.set_time(elapsed, standard, timeout, large=self._large)
-        self.time_left.setText(f'用时 {elapsed:.1f} s')
+        self.time_left.setText('两轮之间不计时' if sop['idle'] else f'用时 {elapsed:.1f} s')
         right = []
         if standard:
             right.append(f'标准 {standard:.1f} s')
-        if timeout:
+        if timeout and not sop['idle']:
             right.append(f'超时 {timeout:g} s')
         self.time_right.setText(' · '.join(right))
         hud = channel['hud']

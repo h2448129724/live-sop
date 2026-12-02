@@ -37,6 +37,8 @@ def test_minimal_config_defaults(tmp_path):
     assert config.steps[1].label == 'b' and len(config.steps[1].roi) == 3
     assert config.alarms.directory == tmp_path / 'data' / 'alarms'
     assert config.channels[0].sources == (SourceChoice('synthetic:'),)
+    assert config.hold_on_ng  # 默认 NG 停住等人工
+    assert not load_config(ROOT / 'configs' / 'wafer.yaml').hold_on_ng  # 出片检查先只报警、自动下一轮
 
 
 def test_local_override_is_merged(tmp_path):
@@ -76,6 +78,7 @@ sop:
         ('channels: {m: {source: x}}\nsop: {steps: [{name: a, timeout_s: abc}]}', '应为数字'),
         ('view: tv\nchannels: {m: {source: x}}\nsop: {steps: [{name: a}]}', 'view'),
         ('channels: [1, 2]', '映射'),
+        ('channels: {m: {source: x}}\nsop: {hold_on_ng: 1, steps: [{name: a}]}', 'hold_on_ng'),
     ],
 )
 def test_errors_are_explained(tmp_path, text, message):

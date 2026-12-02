@@ -44,7 +44,7 @@ EngineResult(frame_seq, sop: SopView, overlays, hud, alarms, cycle, elapsed_ms)
 ## 4. SOP 状态机
 
 待执行 → 进行中 → PASS / NG / 超时。NG 或超时就停在这一步（halted），等“消音放行”（记为人工放行，继续下一步）或“复位”
-（放弃这个节拍，不计入 PASS / NG，从第一步重来）。每步有 `timeout_s`（0 = 不限），整个节拍有 `cycle_timeout_s`。
+（放弃这个节拍，不计入 PASS / NG，从第一步重来）。每步有 `timeout_s`（0 = 不限），整个节拍有 `cycle_timeout_s`。`sop.hold_on_ng: false` 时 NG / 超时不停住，只记录、报警，自动往下走。
 最后一步结束时节拍结束：全部 PASS 才是 PASS，随即开始下一个节拍。
 
 ## 5. 稳定性（7×24）

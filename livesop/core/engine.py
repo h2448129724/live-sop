@@ -77,6 +77,8 @@ class EngineContext:
     cycle_timeout_s: float | None = None
     params: Mapping[str, Any] = field(default_factory=dict)
     clock: Callable[[], float] = time.monotonic
+    #: NG / 超时时停住等人工（放行 / 复位）；``False`` 时只记 NG、报警，自动往下走。
+    hold_on_ng: bool = True
 
 
 class InspectionEngine(Protocol):
@@ -96,7 +98,7 @@ class SopEngineBase:
     """带 SOP 状态机与指令队列的引擎底座；子类实现 ``inspect``。"""
 
     name = 'base'
-    #: 节拍结束后马上开始下一个；``False`` 时停在“已完成”，由子类在现场复位后调 ``machine.next_cycle()``。
+    #: 节拍结束后马上开始下一个；``False`` 时停在空闲，由子类看到现场开始了再调 ``machine.next_cycle()``。
     auto_next = True
 
     def __init__(self) -> None:
@@ -114,7 +116,11 @@ class SopEngineBase:
     def start(self, context: EngineContext) -> None:
         self.context = context
         self.machine = SopMachine(
-            context.steps, cycle_timeout_s=context.cycle_timeout_s, clock=context.clock, auto_next=self.auto_next
+            context.steps,
+            cycle_timeout_s=context.cycle_timeout_s,
+            clock=context.clock,
+            auto_next=self.auto_next,
+            hold=context.hold_on_ng,
         )
 
     def command(self, command: EngineCommand) -> None:
@@ -178,7 +184,10 @@ class SopEngineBase:
             elif command.kind == 'release':
                 events.extend(machine.release())
             elif command.kind == 'advance':
-                events.extend(machine.pass_current(command.detail or '手动推进'))
+                if machine.idle:  # 空闲时“手动推进”= 手动开始一个节拍
+                    events.extend(machine.next_cycle())
+                else:
+                    events.extend(machine.pass_current(command.detail or '手动推进'))
             elif command.kind == 'inject_ng':
                 events.extend(machine.fail_current(command.detail or '手动注入 NG'))
             elif command.kind == 'inject_timeout':

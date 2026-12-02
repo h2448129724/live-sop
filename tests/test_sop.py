@@ -137,19 +137,50 @@ def test_paused_changes_signature():
     assert machine.view().signature != before
 
 
-def test_hold_after_cycle_until_next_cycle():
+def test_idle_between_cycles_until_next_cycle():
     clock = FakeClock()
-    machine = SopMachine([StepSpec('eject', '出片', 10)], clock=clock, auto_next=False)
-    machine.start()
-    clock.advance(3)
+    machine = SopMachine([StepSpec('eject', '出片', 10), StepSpec('pick', '取片', 10)], clock=clock, auto_next=False)
+    assert machine.tick() == [] and machine.idle  # 开机空闲：不自己开始
+    assert machine.pass_current() == [] and machine.view().idle and machine.view().cycle_index == 0
+    assert kinds(machine.next_cycle()) == ['step_started']
+    assert machine.next_cycle() == []  # 不在空闲时什么也不做
+    clock.advance(1)
+    machine.pass_current()
+    clock.advance(2)
     events = machine.pass_current()
     assert kinds(events) == ['step_passed', 'cycle_ended']  # 不马上开始下一个
+    assert events[-1].cycle.duration_s == pytest.approx(3)
     view = machine.view()
-    assert view.done and view.current is None and view.steps[0].state == StepState.PASS
-    clock.advance(50)  # 停在“已完成”时不超时，用时也不走
+    assert view.idle and view.current is None and view.steps[1].state == StepState.PASS
+    clock.advance(50)  # 空闲时不超时，用时也不走
     assert machine.tick() == [] and machine.view().cycle_elapsed_s == pytest.approx(3)
     assert machine.pass_current() == [] and machine.current_step is None
     assert kinds(machine.next_cycle()) == ['step_started']
-    assert machine.next_cycle() == []  # 不在“已完成”时什么也不做
     view = machine.view()
-    assert not view.done and view.cycle_index == 2 and view.cycle_elapsed_s == 0
+    assert not view.idle and view.cycle_index == 2 and view.cycle_elapsed_s == 0
+
+
+def test_reset_goes_idle_when_engine_starts_cycles():
+    clock = FakeClock()
+    machine = SopMachine([StepSpec('eject', '出片', 10)], clock=clock, auto_next=False)
+    machine.next_cycle()
+    machine.fail_current('缺片')
+    assert kinds(machine.reset()) == ['cycle_reset']
+    view = machine.view()
+    assert view.idle and not view.halted and view.passed == 0 and view.failed == 0
+    assert view.steps[0].state == StepState.PENDING
+    assert machine.reset() == []
+
+
+def test_no_hold_records_ng_and_moves_on():
+    clock = FakeClock()
+    machine = SopMachine([StepSpec('eject', '出片', 10), StepSpec('pick', '取片', 10)], clock=clock, hold=False)
+    machine.start()
+    events = machine.fail_current('出片缺 4 号')
+    assert kinds(events) == ['step_failed', 'step_started']  # 不停住，直接进下一步
+    assert not machine.halted and machine.current_step.name == 'pick'
+    clock.advance(11)
+    assert kinds(machine.tick()) == ['step_timeout', 'cycle_ended', 'step_started']  # 超时也一样
+    view = machine.view()
+    assert view.failed == 1 and view.last_cycle.verdict == 'ng'
+    assert [step.state for step in view.last_cycle.steps] == [StepState.NG, StepState.TIMEOUT]

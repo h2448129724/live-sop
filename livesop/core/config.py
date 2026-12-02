@@ -70,6 +70,8 @@ class LiveConfig:
     data_dir: Path
     #: 启动时全屏（看板机）。
     fullscreen: bool = False
+    #: NG / 超时时 SOP 停住等人工；``false`` 只报警、自动进下一轮。
+    hold_on_ng: bool = True
 
 
 def deep_merge(base: Mapping, override: Mapping) -> dict:
@@ -242,6 +244,9 @@ def load_config(path: str | Path) -> LiveConfig:
     fullscreen = raw.get('fullscreen', False)
     if not isinstance(fullscreen, bool):
         raise ConfigError(f'fullscreen 应为 true / false，实际为 {fullscreen!r}')
+    hold_on_ng = sop_raw.get('hold_on_ng', True)
+    if not isinstance(hold_on_ng, bool):
+        raise ConfigError(f'sop.hold_on_ng 应为 true / false，实际为 {hold_on_ng!r}')
     directory = alarms_raw.get('directory', 'alarms')
     alarms = AlarmConfig(
         None if directory is None else data_dir / str(directory),
@@ -262,6 +267,7 @@ def load_config(path: str | Path) -> LiveConfig:
         alarms,
         data_dir,
         fullscreen,
+        hold_on_ng,
     )
 
 

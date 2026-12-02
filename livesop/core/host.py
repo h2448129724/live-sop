@@ -51,6 +51,7 @@ class LiveHost:
                 channel,
                 steps=config.steps,
                 cycle_timeout_s=config.cycle_timeout_s,
+                hold_on_ng=config.hold_on_ng,
                 engine=config.engine,
                 base_dir=config.base_dir,
                 alarms=self.alarms,
@@ -160,8 +161,8 @@ class LiveHost:
         current = sop.steps[sop.current] if sop and sop.current is not None else None
         if sop is None:
             cycle_text, cycle_tone = '等待开始', 'neutral'
-        elif sop.done:
-            cycle_text, cycle_tone = f'本轮完成 {sop.cycle_elapsed_s:.1f} s，等现场复位', 'ok'
+        elif sop.idle:
+            cycle_text, cycle_tone = '等下一轮开始', 'neutral'
         elif sop.paused and not sop.halted:
             cycle_text, cycle_tone = f'视频断开，计时暂停 {sop.cycle_elapsed_s:.1f} s', 'warn'
         elif sop.halted:
@@ -210,12 +211,12 @@ class LiveHost:
                 'last_duration': last.duration_s if last is not None else None,
                 'last_index': last.index if last is not None else 0,
                 'paused': bool(sop and sop.paused),
-                'done': bool(sop and sop.done),
+                'idle': bool(sop and sop.idle),
                 'cycle_elapsed': sop.cycle_elapsed_s if sop else 0.0,
                 'standard': status.standard_s,
-                # 用时条的上限：当前步骤的超时，没有就用节拍超时
-                'timeout': (current.timeout_s if current is not None and current.timeout_s else None)
-                or self.config.cycle_timeout_s
+                # 用时条按节拍用时画，上限用节拍超时；没配节拍超时就用当前步骤的超时
+                'timeout': self.config.cycle_timeout_s
+                or (current.timeout_s if current is not None and current.timeout_s else None)
                 or None,
                 'step_index': sop.current if sop and sop.current is not None else None,
                 'halt_text': (f'{current.label} {current.text}' if sop and sop.halted and current else ''),

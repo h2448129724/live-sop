@@ -55,6 +55,7 @@ class LiveChannel:
         steps: tuple[StepSpec, ...],
         cycle_timeout_s: float | None,
         engine: EngineConfig,
+        hold_on_ng: bool = True,
         base_dir: Path | None,
         alarms: AlarmBook,
         on_change: Callable[[], None] = lambda: None,
@@ -69,6 +70,7 @@ class LiveChannel:
         self._clock = clock
         self._steps = steps
         self._cycle_timeout_s = cycle_timeout_s
+        self._hold_on_ng = hold_on_ng
         self._engine_config = engine
         self.engine = create_engine(engine.kind)
         self.reader = StreamReader(
@@ -97,7 +99,14 @@ class LiveChannel:
 
     def start(self) -> None:
         self.engine.start(
-            EngineContext(self.name, self._steps, self._cycle_timeout_s, self._engine_config.params, self._clock)
+            EngineContext(
+                self.name,
+                self._steps,
+                self._cycle_timeout_s,
+                self._engine_config.params,
+                self._clock,
+                hold_on_ng=self._hold_on_ng,
+            )
         )
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name=f'live-infer-{self.name}', daemon=True)

@@ -51,6 +51,13 @@ QPushButton:pressed {{ background: #1f242d; }}
 QPushButton:checked {{ background: #2f3a4c; border-color: #58a6ff; }}
 QComboBox {{ background: #232833; border: 1px solid #353c48; border-radius: 6px; padding: 3px 8px; }}
 QComboBox QAbstractItemView {{ background: #232833; selection-background-color: #2f3a4c; }}
+QSpinBox {{ background: #232833; border: 1px solid #353c48; border-radius: 5px; padding: 2px 6px; }}
+QSpinBox:focus {{ border-color: #58a6ff; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 16px; background: #2b3240; border: none; }}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: #364052; }}
+QPushButton#primary {{ background: #1f6feb; border-color: #388bfd; color: #ffffff; font-weight: 600; }}
+QPushButton#primary:hover {{ background: #388bfd; }}
+QPushButton#primary:disabled {{ background: #232833; border-color: #353c48; color: {TEXT_MUTED}; font-weight: normal; }}
 QListWidget {{ background: transparent; border: none; }}
 QListWidget::item {{ border-bottom: 1px solid {BORDER}; }}
 QListWidget::item:selected {{ background: #222833; }}

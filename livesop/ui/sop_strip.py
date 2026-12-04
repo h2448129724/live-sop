@@ -273,7 +273,11 @@ class SopStrip(QFrame):
         if index is None:
             index = 0
         label = steps[index]['label'] if steps else '—'
-        if sop['idle']:
+        calibrating = bool(channel.get('calibrating'))
+        if calibrating:
+            self.step_hint.setText('标定模式')
+            self.step_name.setText('槽口标定')
+        elif sop['idle']:
             self.step_hint.setText('等下一轮')
             self.step_name.setText(f'等{label}')
         else:
@@ -288,6 +292,8 @@ class SopStrip(QFrame):
                 'ng',
                 buttons=False,
             )
+        elif calibrating:
+            self._show_normal(channel)
         elif sop['halted']:
             self._show_banner(sop['halt_text'], sop['halt_reason'], sop['halt_tone'], buttons=True)
         else:
@@ -312,11 +318,15 @@ class SopStrip(QFrame):
         sop = channel['sop']
         self.segments.setVisible(bool(channel['indicators']))
         self.segments.set_items(channel['indicators'], detail=self._detail, large=self._large)
+        calibrating = bool(channel.get('calibrating'))
         elapsed, standard, timeout = sop['cycle_elapsed'], sop['standard'], sop['timeout']
-        if sop['idle']:  # 两轮之间：不计时
+        if sop['idle'] or calibrating:  # 两轮之间或标定中：不计时
             elapsed = 0.0
         self.time_bar.set_time(elapsed, standard, timeout, large=self._large)
-        self.time_left.setText('两轮之间不计时' if sop['idle'] else f'用时 {elapsed:.1f} s')
+        if calibrating:
+            self.time_left.setText('标定中暂停检测（实时预览各槽概率）')
+        else:
+            self.time_left.setText('两轮之间不计时' if sop['idle'] else f'用时 {elapsed:.1f} s')
         right = []
         if standard:
             right.append(f'标准 {standard:.1f} s')

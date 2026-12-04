@@ -32,6 +32,10 @@ def main() -> int:
     if args.offscreen:
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+    from livesop.ui.qt_plugins import use_pyside_qt_plugins
+
+    use_pyside_qt_plugins()
+
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 

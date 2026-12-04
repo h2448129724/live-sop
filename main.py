@@ -24,6 +24,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
+    from livesop.ui.qt_plugins import use_pyside_qt_plugins
+
+    use_pyside_qt_plugins()
+
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from livesop.core.config import ConfigError, load_config

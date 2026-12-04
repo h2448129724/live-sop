@@ -10,8 +10,9 @@ display_fps: 25
 channels:
   main:
     label: 出片工位
-    source: "file:data/videos/705efc5a8ab11632b3da2fe6057ba8b1.mp4"
+    source: "rtsp://admin:tiannake.1314@192.168.1.64:554/Streaming/Channels/102"
     sources:
+      - {spec: "rtsp://admin:tiannake.1314@192.168.1.64:554/Streaming/Channels/102", label: "摄像头"}
       - {spec: "file:data/videos/705efc5a8ab11632b3da2fe6057ba8b1.mp4", label: "录像 · 48秒"}
       - {spec: "file:data/videos/d765b240921f90e05474ae40e3ecc9bd.mp4", label: "录像 · 68秒"}
       - {spec: "file:data/videos/7713fa0dcf9f25cde665f4756b7a02d1.mp4", label: "录像 · 89秒"}
@@ -23,6 +24,7 @@ engine:
   params:
     fill_window_s: 1.5 # 第一片露头后这么久内 8 个槽口都要出现过片，否则「出片缺 x 号」
     refill_n: 3        # 没取空时这么多个槽口一起冒出片，算又出片了（新节拍）
+    on_p: 0.7          # 有片概率达到这个值才算有片
     # 锚点按 1280×720 来写：(中心 x, 槽顶 y)。实时画面只是按比例缩放时不用改。
     # 取景变了（裁切、放大）才改锚点。box 是 [左右半宽, 槽顶往上, 槽顶往下]。
     frame: [1280, 720]

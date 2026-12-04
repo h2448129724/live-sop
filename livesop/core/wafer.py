@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Sequence
 
 import numpy as np
@@ -24,7 +25,7 @@ from .engine import EngineContext, Indicator, SopEngineBase
 from .overlay import Box
 from .sop import SopEvent, SopMachine
 from .wafer_infer import CLASS_PRESENT, SlotPredictor
-from .wafer_slots import default_slots, layout_from_params
+from .wafer_slots import SlotLayout, default_slots, layout_from_params
 
 #: ``(8, 2)`` 概率：空、有片。
 Predictor = Callable[[np.ndarray], np.ndarray]
@@ -57,7 +58,11 @@ class WaferEngine(SopEngineBase):
             raise ValueError(f'出片检查的 SOP 步骤应为 eject（出片）、pick（取片），实际为 {names}')
         super().start(context)
         params = context.params
-        self.slots = _as_slots(params['slots']) if params.get('slots') else layout_from_params(params).normalized()
+        self._layout_lock = threading.Lock()
+        self._layout = layout_from_params(params)
+        self.slots = _as_slots(params['slots']) if params.get('slots') else self._layout.normalized()
+        self._calibrating = False
+        self._need_phase_reset = False
         self.fill_window_s = float(params.get('fill_window_s', 1.5))
         self.refill_n = int(params.get('refill_n', 3))
         self.refill_s = float(params.get('refill_s', 0.3))
@@ -85,11 +90,52 @@ class WaferEngine(SopEngineBase):
         #: 取片阶段里确认空过的槽口：只有它们重新有片才算又出片（手挡一下、刚出的片都不算）。
         self._cleared = np.zeros(8, dtype=bool)
 
+    def layout(self) -> SlotLayout:
+        """当前槽口锚点与框尺寸（线程安全）。"""
+
+        with self._layout_lock:
+            return self._layout
+
+    def set_layout(self, layout: SlotLayout) -> None:
+        """热更新槽口锚点与框尺寸，下一帧立即生效，不重载模型。"""
+
+        slots = layout.normalized()
+        with self._layout_lock:
+            self._layout = layout
+            self.slots = slots
+
+    def set_calibrating(self, active: bool) -> None:
+        """进入 / 退出标定模式：标定中仍实时算各槽概率，但不推进 SOP、不报警。"""
+
+        active = bool(active)
+        with self._layout_lock:
+            was = self._calibrating
+            self._calibrating = active
+            if was and not active:
+                self._need_phase_reset = True
+        self.set_calibration_pause(active)
+
+    def _reset_slot_state(self) -> None:
+        self._on = np.zeros(8, dtype=bool)
+        self._high = np.zeros(8, dtype=int)
+        self._low = np.zeros(8, dtype=int)
+        self._known = np.zeros(8, dtype=bool)
+        self.phase = PICK
+        self._fill_since = 0.0
+        self._seen = np.zeros(8, dtype=bool)
+        self._missed = ''
+        self._rose_at = np.full(8, -np.inf)
+        self._cleared = np.zeros(8, dtype=bool)
+
     def predict(self, image: np.ndarray) -> np.ndarray:
         """一帧 → ``(8, 2)`` 概率。测试可以换成自己的函数。"""
 
+        with self._layout_lock:
+            slots = self.slots
         if self._predictor is None:
-            self._predictor = SlotPredictor(self.model_path, self.slots)
+            self._predictor = SlotPredictor(self.model_path, slots)
+        elif hasattr(self._predictor, 'slots'):
+            self._predictor.slots = slots
         return self._predictor(image)
 
     def _update_slots(self, probs: np.ndarray, now: float) -> None:
@@ -134,7 +180,23 @@ class WaferEngine(SopEngineBase):
 
     def inspect(self, frame, machine: SopMachine):
         now = self._clock()
+        with self._layout_lock:
+            calibrating = self._calibrating
+            need_reset = self._need_phase_reset
+            self._need_phase_reset = False
+            slots = self.slots
+        if need_reset:
+            self._reset_slot_state()
         self._probs = np.asarray(self.predict(frame.image), np.float32)
+        if calibrating:
+            self._on = self._probs[:, CLASS_PRESENT] >= self.on_p
+            count = int(self._on.sum())
+            overlays = tuple(
+                Box(x0, y0, x1, y1, str(index + 1), 'ok' if self._on[index] else 'neutral')
+                for index, (x0, y0, x1, y1) in enumerate(slots)
+            )
+            hud = (('标定中', f'{count} / 8'),)
+            return overlays, hud, [], []
         self._update_slots(self._probs, now)
         count = int(self._on.sum())
         events: list[SopEvent] = []
@@ -178,7 +240,7 @@ class WaferEngine(SopEngineBase):
                     self.phase = EMPTY
 
         overlays = []
-        for index, slot in enumerate(self.slots):
+        for index, slot in enumerate(slots):
             x0, y0, x1, y1 = slot
             tone = 'ok' if self._on[index] else 'neutral'
             overlays.append(Box(x0, y0, x1, y1, str(index + 1), tone))

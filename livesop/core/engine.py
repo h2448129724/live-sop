@@ -110,6 +110,8 @@ class SopEngineBase:
         self._hud: tuple[tuple[str, str], ...] = ()
         self._indicators: tuple[Indicator, ...] = ()
         self._frame_seq = 0
+        self._stream_paused = False
+        self._calibration_paused = False
 
     # ------------------------------------------------------------------ 接口
 
@@ -127,6 +129,20 @@ class SopEngineBase:
         with self._lock:
             self._commands.append(command)
 
+    def set_calibration_pause(self, active: bool) -> None:
+        """标定期间暂停 SOP 计时（不干扰视频断流自带的暂停/恢复）。"""
+
+        with self._lock:
+            self._calibration_paused = bool(active)
+
+    def _sync_pause(self, machine: SopMachine) -> None:
+        with self._lock:
+            paused = self._stream_paused or self._calibration_paused
+        if paused:
+            machine.pause()
+        else:
+            machine.resume()
+
     def stop(self) -> None:
         return None
 
@@ -135,6 +151,7 @@ class SopEngineBase:
         if machine is None or self.context is None:
             raise RuntimeError('引擎还没有 start')
         started = time.perf_counter()
+        self._sync_pause(machine)
         events: list[SopEvent] = [*machine.tick(), *self._apply_commands(machine)]
         extra_alarms: list[AlarmEvent] = []
         if frame is not None:
@@ -193,9 +210,13 @@ class SopEngineBase:
             elif command.kind == 'inject_timeout':
                 events.extend(machine.timeout_current(command.detail or '手动注入超时'))
             elif command.kind == 'pause':
-                machine.pause()
+                with self._lock:
+                    self._stream_paused = True
+                self._sync_pause(machine)
             elif command.kind == 'resume':
-                machine.resume()
+                with self._lock:
+                    self._stream_paused = False
+                self._sync_pause(machine)
         return events
 
     @staticmethod

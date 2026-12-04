@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -31,7 +32,9 @@ from PySide6.QtWidgets import (
 
 from livesop.core.host import LiveHost
 from livesop.core.meters import FpsMeter
+from livesop.core.wafer_slots import SlotLayout
 
+from .calibration_panel import CalibrationPanel
 from .display_prep import DisplayPrep
 from .gui_thread import gui_thread
 from .panels import AlarmPanel, DebugBar, SnapshotDialog, SopPanel, card, chip, set_chip
@@ -113,11 +116,15 @@ class MainWindow(QMainWindow):
         self._focus = self._names[0]
         self._view = view or host.config.view
         self._display_meters = {name: FpsMeter() for name in self._names}
+        self._display_seq: dict[int, int] = {}
         self._result_seq: dict[int, int] = {}
         self._refresh_pending = False
         self._started_at = time.monotonic()
         self._closed = False
         self._drawer: str | None = None
+        self._calib_channel: str | None = None
+        self._calib_saved: SlotLayout | None = None
+        self._calib_current: SlotLayout | None = None
 
         self.prep = DisplayPrep(host, max_fps=host.config.display_fps)
         self._build()
@@ -172,6 +179,11 @@ class MainWindow(QMainWindow):
         self.debug_button.setToolTip('步骤明细与 Mock 调试')
         self.debug_button.clicked.connect(lambda checked: self._open_drawer('debug' if checked else None))
         top.addWidget(self.debug_button)
+        self.calibrate_button = QPushButton('标定槽口')
+        self.calibrate_button.setCheckable(True)
+        self.calibrate_button.setToolTip('拖动画面或微调坐标标定 8 个槽口锚点，保存到本机覆盖配置')
+        self.calibrate_button.clicked.connect(self._on_calibrate_button_clicked)
+        top.addWidget(self.calibrate_button)
         top.addSpacing(12)
         self.mode_group = QButtonGroup(self)
         self.mode_buttons: dict[str, QPushButton] = {}
@@ -197,10 +209,27 @@ class MainWindow(QMainWindow):
         column = QVBoxLayout(page)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(8)
+        stage = QHBoxLayout()
+        stage.setContentsMargins(0, 0, 0, 0)
+        stage.setSpacing(10)
         self.canvas = VideoCanvas()
         self.canvas.resized.connect(self._update_targets)
         self.canvas.resized.connect(page.place_drawers)  # 看板 / 工程调试切换时状态条高度会变
-        column.addWidget(self.canvas, 1)
+        self.canvas.layout_changed.connect(self._on_calibration_layout_changed)
+        stage.addWidget(self.canvas, 1)
+        # 标定面板并排停靠在画面右侧，不遮挡视频（8 个槽口全程完整可见）
+        self.calibration_panel = CalibrationPanel()
+        self.calibration_panel.hide()
+        self.canvas.slot_selected.connect(self.calibration_panel.select_slot)
+        self.calibration_panel.layout_changed.connect(self._on_calibration_layout_changed)
+        self.calibration_panel.slot_selected.connect(self.canvas.set_calibration_selected)
+        self.calibration_panel.move_all_toggled.connect(self.canvas.set_calibration_move_all)
+        self.calibration_panel.freeze_toggled.connect(self._on_calibration_freeze_toggled)
+        self.calibration_panel.save_requested.connect(self._save_calibration)
+        self.calibration_panel.revert_requested.connect(self._revert_calibration)
+        self.calibration_panel.close_requested.connect(self._request_close_calibration)
+        stage.addWidget(self.calibration_panel)
+        column.addLayout(stage, 1)
         page.canvas = self.canvas
         self.strip = SopStrip()
         self.strip.reset_clicked.connect(lambda: self.host.command(self._focus, 'reset'))
@@ -225,7 +254,10 @@ class MainWindow(QMainWindow):
         self.debug_bar.drop_stream.connect(lambda: self.host.simulate_loss(self._focus))
         debug_layout.addWidget(self.debug_bar)
         debug_layout.addStretch(1)
-        self.drawers = {'alarms': _Drawer(page, self.alarm_panel), 'debug': _Drawer(page, debug)}
+        self.drawers = {
+            'alarms': _Drawer(page, self.alarm_panel),
+            'debug': _Drawer(page, debug),
+        }
         page.drawers = list(self.drawers.values())
         return page
 
@@ -267,8 +299,9 @@ class MainWindow(QMainWindow):
         self.strip.set_large(board)
         self.strip.set_detail(not board)
         self.debug_button.setVisible(view == 'workbench')
+        self.calibrate_button.setVisible(view == 'workbench' and self.host.slot_layout(self._focus) is not None)
         self.alarm_button.setVisible(view != 'grid')
-        if view == 'grid' or (board and self._drawer == 'debug'):
+        if view == 'grid' or (board and self._drawer in ('debug', 'calibrate')):
             self._open_drawer(None)
         self.channel_box.setEnabled(view != 'grid')
         self._update_targets()
@@ -277,9 +310,13 @@ class MainWindow(QMainWindow):
     def set_focus(self, name: str | None) -> None:
         if not name or name == self._focus:
             return
+        if self._drawer == 'calibrate':
+            self._open_drawer(None)
         self._focus = name
+        self.calibrate_button.setVisible(self._view == 'workbench' and self.host.slot_layout(self._focus) is not None)
         self.canvas.clear_image()
         self.canvas.set_result((), 0)
+        self._display_seq.pop(id(self.canvas), None)
         self._result_seq.pop(id(self.canvas), None)
         self._update_targets()
         self.refresh_panels()
@@ -290,17 +327,130 @@ class MainWindow(QMainWindow):
         self.set_view('workbench')
 
     def _open_drawer(self, name: str | None) -> None:
-        """打开一个抽屉（同时只开一个）；``None`` 收起。"""
+        """打开一个面板（同时只开一个）；``None`` 收起。标定面板并排停靠不挡画面，告警/调试以抽屉浮出。"""
 
+        if self._drawer == 'calibrate' and name != 'calibrate':
+            self._exit_calibration(revert=True)
+        if name == 'calibrate' and self._drawer != 'calibrate':
+            if not self._enter_calibration():
+                name = None
         self._drawer = name
         for key, drawer in self.drawers.items():
             drawer.setVisible(key == name)
             if key == name:
                 drawer.raise_()
+        self.calibration_panel.setVisible(name == 'calibrate')
         self.alarm_button.setChecked(name == 'alarms')
         self.debug_button.setChecked(name == 'debug')
+        self.calibrate_button.setChecked(name == 'calibrate')
+        self._update_targets()
         if name is not None:
             self.refresh_panels()
+
+    # ------------------------------------------------------------------ 槽口标定
+
+    def _calibration_dirty(self) -> bool:
+        return (
+            self._calib_saved is not None
+            and self._calib_current is not None
+            and self._calib_current != self._calib_saved
+        )
+
+    def _enter_calibration(self) -> bool:
+        layout = self.host.slot_layout(self._focus)
+        if layout is None:
+            return False
+        self._calib_channel = self._focus
+        self._calib_saved = layout
+        self._calib_current = layout
+        self.host.set_calibrating(self._focus, True)
+        self.canvas.set_calibration(layout, selected=0, move_all=False)
+        self.calibration_panel.load(layout, self.host.local_config_path(), frozen=self.host.is_frozen(self._focus))
+        self.canvas.setFocus()
+        return True
+
+    def _exit_calibration(self, *, revert: bool = True) -> None:
+        channel = self._calib_channel
+        saved = self._calib_saved
+        if channel is not None:
+            if revert and saved is not None and self._calibration_dirty():
+                self.host.set_slot_layout(channel, saved)
+            self.host.set_calibrating(channel, False)
+        self._calib_channel = None
+        self._calib_saved = None
+        self._calib_current = None
+        self.canvas.set_calibration(None)
+
+    def _on_calibrate_button_clicked(self, checked: bool) -> None:
+        if checked:
+            self._open_drawer('calibrate')
+        else:
+            self._request_close_calibration()
+
+    def _request_close_calibration(self) -> None:
+        if self._drawer != 'calibrate':
+            return
+        if not self._calibration_dirty():
+            self._open_drawer(None)
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle('保存槽口标定')
+        box.setText('槽口锚点有未保存的改动，退出前要保存吗？')
+        save_btn = box.addButton('保存并退出', QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton('放弃改动', QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton('继续标定', QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save_btn:
+            if self._save_calibration():
+                self._open_drawer(None)
+            else:
+                self.calibrate_button.setChecked(True)
+        elif clicked is discard_btn:
+            self._open_drawer(None)
+        else:
+            self.calibrate_button.setChecked(True)
+
+    def _on_calibration_layout_changed(self, layout: SlotLayout) -> None:
+        if self._calib_channel is None:
+            return
+        self._calib_current = layout
+        dirty = self._calibration_dirty()
+        self.canvas.set_calibration(layout)
+        self.calibration_panel.set_layout(layout, dirty=dirty)
+        self.host.set_slot_layout(self._calib_channel, layout)
+
+    def _on_calibration_freeze_toggled(self, checked: bool) -> None:
+        if self._calib_channel is None:
+            return
+        ok = self.host.set_frozen(self._calib_channel, checked)
+        if checked and not ok:
+            self.calibration_panel.set_frozen(False)
+            self.calibration_panel.show_note('暂无画面', 'warn')
+            return
+        self.calibration_panel.set_frozen(self.host.is_frozen(self._calib_channel))
+
+    def _save_calibration(self) -> bool:
+        if self._calib_channel is None or self._calib_current is None:
+            return False
+        try:
+            saved = self.host.save_slot_layout(self._calib_channel, self._calib_current)
+        except Exception as error:  # noqa: BLE001
+            logger.exception('保存槽口标定失败')
+            self.calibration_panel.show_note('保存失败', 'ng')
+            self.calibration_panel.hint_label.setText(f'保存失败：{error}')
+            return False
+        self._calib_saved = self._calib_current
+        self.calibration_panel.mark_saved(saved)
+        return True
+
+    def _revert_calibration(self) -> None:
+        if self._calib_channel is None or self._calib_saved is None:
+            return
+        self._calib_current = self._calib_saved
+        self.canvas.set_calibration(self._calib_saved)
+        self.calibration_panel.set_layout(self._calib_saved, dirty=False)
+        self.host.set_slot_layout(self._calib_channel, self._calib_saved)
 
     def _visible_canvases(self) -> dict[str, VideoCanvas]:
         if self._view == 'grid':
@@ -320,10 +470,13 @@ class MainWindow(QMainWindow):
         for name, canvas in self._visible_canvases().items():
             changed = False
             display = self.prep.images[name].latest()
-            if display is not None and display[1].frame_seq != canvas.shown_seq:
+            if display is not None and self._display_seq.get(id(canvas)) != display[0]:
+                self._display_seq[id(canvas)] = display[0]
                 image = display[1]
+                is_new_frame = image.frame_seq != canvas.shown_seq
                 canvas.set_image(image.image, image.source_size, image.frame_seq)
-                self._display_meters[name].tick()
+                if is_new_frame:
+                    self._display_meters[name].tick()
                 changed = True
             result = self.host.result(name)
             if result is not None and self._result_seq.get(id(canvas)) != result[0]:
@@ -368,6 +521,8 @@ class MainWindow(QMainWindow):
                     view['alarms']['counts'],
                     self.host.config.alarms.max_entries,
                 )
+            if self._drawer == 'calibrate':
+                self.calibration_panel.set_frozen(bool(focus.get('frozen')))
         else:
             for name, cell in self.cells.items():
                 channel = channels[name]
@@ -428,6 +583,8 @@ class MainWindow(QMainWindow):
             self.toggle_fullscreen()
         elif event.key() == Qt.Key.Key_Escape and self.isFullScreen():
             self.showNormal()
+        elif event.key() == Qt.Key.Key_Escape and self._drawer == 'calibrate':
+            self._request_close_calibration()
         else:
             super().keyPressEvent(event)
 
@@ -440,6 +597,8 @@ class MainWindow(QMainWindow):
     def shutdown(self) -> bool:
         if self._closed:
             return True
+        if self._drawer == 'calibrate':
+            self._open_drawer(None)
         self._closed = True
         self._frame_timer.stop()
         self._panel_timer.stop()

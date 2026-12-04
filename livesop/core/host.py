@@ -10,6 +10,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .alarms import AlarmBook
@@ -18,6 +19,7 @@ from .config import LiveConfig
 from .engine import EngineResult
 from .reader import StreamState
 from .sources import FramePacket, menu_label
+from .wafer_slots import SlotLayout, local_config_path, save_layout_override
 
 logger = logging.getLogger('livesop.host')
 
@@ -111,7 +113,7 @@ class LiveHost:
     # ------------------------------------------------------------------ 数据
 
     def frame(self, channel: str) -> tuple[int, FramePacket] | None:
-        return self.channels[channel].frames.latest()
+        return self.channels[channel].display_frame()
 
     def result(self, channel: str) -> tuple[int, EngineResult] | None:
         return self.channels[channel].results.latest()
@@ -159,8 +161,11 @@ class LiveHost:
                 )
         last = sop.last_cycle if sop else None
         current = sop.steps[sop.current] if sop and sop.current is not None else None
+        calibrating = channel.is_calibrating()
         if sop is None:
             cycle_text, cycle_tone = '等待开始', 'neutral'
+        elif calibrating:
+            cycle_text, cycle_tone = '槽口标定中，暂停检测', 'accent'
         elif sop.idle:
             cycle_text, cycle_tone = '等下一轮开始', 'neutral'
         elif sop.paused and not sop.halted:
@@ -192,6 +197,8 @@ class LiveHost:
             'engine_errors': status.engine_errors,
             'hud': list(result.hud) if result else [],
             'indicators': [(item.label, item.tone, item.value) for item in result.indicators] if result else [],
+            'frozen': channel.is_frozen(),
+            'calibrating': calibrating,
             'sop': {
                 'steps': steps,
                 'cycle_index': sop.cycle_index if sop else 0,
@@ -243,6 +250,32 @@ class LiveHost:
 
     def mark_false_positive(self, alarm_id: int) -> None:
         self.alarms.mark_false_positive(alarm_id)
+
+    # ------------------------------------------------------------------ 槽口标定
+
+    def local_config_path(self) -> Path:
+        return local_config_path(self.config.path)
+
+    def slot_layout(self, channel: str) -> SlotLayout | None:
+        return self.channels[channel].slot_layout()
+
+    def set_slot_layout(self, channel: str, layout: SlotLayout) -> None:
+        self.channels[channel].set_slot_layout(layout)
+
+    def save_slot_layout(self, channel: str, layout: SlotLayout) -> Path:
+        self.channels[channel].set_slot_layout(layout)
+        saved = save_layout_override(self.config.path, layout)
+        logger.info('通道 %s：已保存槽口锚点到 %s', channel, saved)
+        return saved
+
+    def set_calibrating(self, channel: str, active: bool) -> None:
+        self.channels[channel].set_calibrating(active)
+
+    def set_frozen(self, channel: str, frozen: bool) -> bool:
+        return self.channels[channel].set_frozen(frozen)
+
+    def is_frozen(self, channel: str) -> bool:
+        return self.channels[channel].is_frozen()
 
 
 __all__ = ['LiveHost', 'STREAM_TONE']

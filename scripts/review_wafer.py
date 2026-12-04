@@ -320,6 +320,9 @@ def main() -> None:
             added = export_queue()
             print(f'待看新增 {added} 张，目录 {QUEUE}')
         window_queue = None
+    from livesop.ui.qt_plugins import use_pyside_qt_plugins
+
+    use_pyside_qt_plugins()
     app = QApplication(sys.argv)
     window = ReviewWindow(window_queue, recheck=recheck)
     window.show()

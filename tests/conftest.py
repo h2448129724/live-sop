@@ -3,6 +3,10 @@ import os
 # 界面测试不弹窗口。必须在 import PySide6 之前设。
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+from livesop.ui.qt_plugins import use_pyside_qt_plugins
+
+use_pyside_qt_plugins()
+
 
 class FakeClock:
     """可手动拨动的单调时钟。"""

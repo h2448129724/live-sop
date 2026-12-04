@@ -5,13 +5,19 @@
 
 from __future__ import annotations
 
+import os
+import re
+import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 import yaml
+
+from .config import deep_merge
 
 #: 1280×720 画面上每个槽口的 ``(中心 x, 槽顶 y)``。
 ANCHORS: tuple[tuple[int, int], ...] = (
@@ -61,6 +67,60 @@ class SlotLayout:
             )
         return tuple(slots)
 
+    def _clamp_point(self, x: int, y: int) -> tuple[int, int]:
+        return (
+            max(0, min(self.frame_w - 1, int(x))),
+            max(0, min(self.frame_h - 1, int(y))),
+        )
+
+    def with_anchor(self, index: int, x: int, y: int) -> SlotLayout:
+        """移动单个槽口锚点（限制在参考画面范围内）。"""
+
+        anchors = list(self.anchors)
+        anchors[index] = self._clamp_point(x, y)
+        return replace(self, anchors=tuple(anchors))
+
+    def shift(self, dx: int, dy: int) -> SlotLayout:
+        """整体平移全部 8 个槽口锚点。"""
+
+        anchors = tuple(self._clamp_point(cx + dx, top + dy) for cx, top in self.anchors)
+        return replace(self, anchors=anchors)
+
+    def interpolate_between_ends(self) -> SlotLayout:
+        """按 1 号和 8 号槽口的首尾位置，线性等分重排中间 2–7 号槽口。"""
+
+        count = len(self.anchors)
+        if count < 3:
+            return self
+        x0, y0 = self.anchors[0]
+        x1, y1 = self.anchors[-1]
+        anchors = []
+        for index in range(count):
+            ratio = index / (count - 1)
+            anchors.append(self._clamp_point(round(x0 + (x1 - x0) * ratio), round(y0 + (y1 - y0) * ratio)))
+        return replace(self, anchors=tuple(anchors))
+
+    def with_box(self, half_w: int, above: int, below: int) -> SlotLayout:
+        """修改裁剪框尺寸（左右半宽、槽顶往上、槽顶往下）。"""
+
+        max_w = max(2, self.frame_w // 2)
+        max_h = max(2, self.frame_h // 2)
+        return replace(
+            self,
+            half_w=max(2, min(max_w, int(half_w))),
+            above=max(0, min(max_h, int(above))),
+            below=max(2, min(max_h, int(below))),
+        )
+
+    def to_params(self) -> dict[str, Any]:
+        """转为写入 ``engine.params`` 的纯数据类型。"""
+
+        return {
+            'frame': [self.frame_w, self.frame_h],
+            'box': [self.half_w, self.above, self.below],
+            'anchors': [[x, y] for x, y in self.anchors],
+        }
+
 
 def default_layout() -> SlotLayout:
     return SlotLayout(ANCHORS)
@@ -85,18 +145,106 @@ def layout_from_params(params: Mapping | None) -> SlotLayout:
     return SlotLayout(anchors, frame_w, frame_h, half_w, above, below)
 
 
+def local_config_path(config_path: Path) -> Path:
+    """本机覆盖配置路径：同目录下的 ``<名字>.local.yaml``（不进仓库）。"""
+
+    resolved = Path(config_path).expanduser().resolve()
+    return resolved.with_name(f'{resolved.stem}.local.yaml')
+
+
 def load_layout(path: Path | None = None) -> SlotLayout:
-    """训练和复核直接读 ``configs/wafer.yaml``，和界面用同一组锚点。"""
+    """训练和复核直接读 ``configs/wafer.yaml``（并合并同目录 ``.local.yaml``），和界面用同一组锚点。"""
 
     file = path or Path(__file__).resolve().parents[2] / 'configs' / 'wafer.yaml'
     if not file.is_file():
         return default_layout()
     raw = yaml.safe_load(file.read_text(encoding='utf-8')) or {}
+    local = local_config_path(file)
+    if local.is_file():
+        override = yaml.safe_load(local.read_text(encoding='utf-8')) or {}
+        if isinstance(raw, Mapping) and isinstance(override, Mapping):
+            raw = deep_merge(raw, override)
     engine = raw.get('engine') or {}
     params = engine.get('params') or {}
     if not isinstance(params, Mapping):
         raise ValueError('engine.params 应为映射')
     return layout_from_params(params)
+
+
+class _FlowList(list):
+    """写 YAML 时按单行流式列表输出，如 ``[303, 494]``。"""
+
+
+class _SlotYamlDumper(yaml.SafeDumper):
+    def increase_indent(self, flow: bool = False, indentless: bool = False) -> Any:
+        return super().increase_indent(flow, False)
+
+
+_SlotYamlDumper.add_representer(
+    _FlowList,
+    lambda dumper, data: dumper.represent_sequence('tag:yaml.org,2002:seq', data, flow_style=True),
+)
+
+_ANCHOR_ITEM_RE = re.compile(r'^(\s*-\s*\[.*\])$')
+
+
+def _format_local_yaml(data: Mapping[str, Any], layout: SlotLayout) -> str:
+    merged: dict[str, Any] = dict(data)
+    engine = dict(merged.get('engine') or {})
+    params = dict(engine.get('params') or {})
+    params['frame'] = _FlowList([layout.frame_w, layout.frame_h])
+    params['box'] = _FlowList([layout.half_w, layout.above, layout.below])
+    params['anchors'] = [_FlowList([x, y]) for x, y in layout.anchors]
+    engine['params'] = params
+    merged['engine'] = engine
+
+    dumped = yaml.dump(merged, Dumper=_SlotYamlDumper, allow_unicode=True, sort_keys=False)
+    lines = dumped.splitlines()
+    out: list[str] = []
+    slot_index = 0
+    in_anchors = False
+    for line in lines:
+        if line.strip() == 'anchors:':
+            in_anchors = True
+            slot_index = 0
+            out.append(line)
+            continue
+        if in_anchors:
+            match = _ANCHOR_ITEM_RE.match(line)
+            if match and slot_index < len(layout.anchors):
+                slot_index += 1
+                out.append(f'{match.group(1)}   # 槽{slot_index}')
+                continue
+            in_anchors = False
+        out.append(line)
+    header = '# 本机覆盖配置（不进仓库），与同名配置文件深合并；可由界面「标定槽口」保存。\n'
+    return header + '\n'.join(out) + '\n'
+
+
+def save_layout_override(config_path: Path, layout: SlotLayout) -> Path:
+    """将槽口锚点与框尺寸写入同目录 ``<名字>.local.yaml``（保留已有其他配置，原子替换）。"""
+
+    target = local_config_path(config_path)
+    existing: dict[str, Any] = {}
+    if target.is_file():
+        loaded = yaml.safe_load(target.read_text(encoding='utf-8')) or {}
+        if not isinstance(loaded, Mapping):
+            raise ValueError(f'{target.name} 应为映射（键: 值）')
+        existing = dict(loaded)
+    text = _format_local_yaml(existing, layout)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp', dir=target.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
 
 
 def _anchors(value: Sequence) -> tuple[tuple[int, int], ...]:
@@ -152,4 +300,6 @@ __all__ = [
     'default_slots',
     'layout_from_params',
     'load_layout',
+    'local_config_path',
+    'save_layout_override',
 ]

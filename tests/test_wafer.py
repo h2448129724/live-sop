@@ -3,12 +3,14 @@ from datetime import datetime
 import numpy as np
 import pytest
 
+from livesop.core.config import load_config
 from livesop.core.engine import EngineCommand, EngineContext
 from livesop.core.mock_engine import create_engine
 from livesop.core.overlay import Box
 from livesop.core.sop import StepSpec, StepState
 from livesop.core.sources import FramePacket
 from livesop.core.wafer import WaferEngine
+from livesop.core.wafer_slots import SlotLayout, default_layout, load_layout, save_layout_override
 from tests.conftest import FakeClock
 
 STEPS = (StepSpec('eject', '出片', 10), StepSpec('pick', '取片', 60))
@@ -194,3 +196,101 @@ def test_anchors_in_params_move_the_boxes():
     assert y0 == (200 - 4) / 720
     assert x1 == (100 + 18) / 1280
     assert y1 == (200 + 48) / 720
+
+
+def test_slot_layout_edits_and_interpolation():
+    layout = default_layout()
+    moved = layout.with_anchor(0, -10, 9999)
+    assert moved.anchors[0] == (0, 719)
+    assert moved.anchors[1:] == layout.anchors[1:]
+
+    shifted = layout.shift(10, -5)
+    assert shifted.anchors[0] == (layout.anchors[0][0] + 10, layout.anchors[0][1] - 5)
+    assert shifted.anchors[-1] == (layout.anchors[-1][0] + 10, layout.anchors[-1][1] - 5)
+
+    ends = SlotLayout(((100, 400),) + ((0, 0),) * 6 + ((800, 470),))
+    interp = ends.interpolate_between_ends()
+    assert interp.anchors[0] == (100, 400)
+    assert interp.anchors[-1] == (800, 470)
+    assert interp.anchors[1] == (200, 410)
+    assert interp.anchors[4] == (500, 440)
+
+    resized = layout.with_box(24, 6, 60)
+    assert (resized.half_w, resized.above, resized.below) == (24, 6, 60)
+
+
+def test_save_layout_override_preserves_other_local_keys_and_reloads(tmp_path):
+    cfg = tmp_path / 'configs' / 'wafer.yaml'
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        'channels:\n'
+        '  main: {source: "synthetic:"}\n'
+        'engine:\n'
+        '  kind: wafer\n'
+        '  params:\n'
+        '    fill_window_s: 1.5\n'
+        '    frame: [1280, 720]\n'
+        '    box: [18, 4, 48]\n'
+        '    anchors:\n'
+        '      - [300, 490]\n'
+        '      - [390, 490]\n'
+        '      - [480, 490]\n'
+        '      - [570, 490]\n'
+        '      - [660, 490]\n'
+        '      - [750, 490]\n'
+        '      - [840, 490]\n'
+        '      - [930, 490]\n'
+        'sop:\n'
+        '  steps:\n'
+        '    - {name: eject, label: 出片, timeout_s: 10}\n'
+        '    - {name: pick, label: 取片, timeout_s: 60}\n',
+        encoding='utf-8',
+    )
+    local = tmp_path / 'configs' / 'wafer.local.yaml'
+    local.write_text(
+        'channels:\n'
+        '  main:\n'
+        '    source: "rtsp://user:pass@192.168.1.64:554/stream"\n'
+        'engine:\n'
+        '  params:\n'
+        '    fill_window_s: 2.0\n',
+        encoding='utf-8',
+    )
+    updated = default_layout().shift(12, -8).with_box(22, 5, 52)
+    saved_path = save_layout_override(cfg, updated)
+    assert saved_path == local
+    text = local.read_text(encoding='utf-8')
+    assert '# 槽1' in text and '# 槽8' in text
+    assert 'rtsp://user:pass@192.168.1.64:554/stream' in text
+
+    reloaded = load_config(cfg)
+    assert reloaded.channels[0].source == 'rtsp://user:pass@192.168.1.64:554/stream'
+    assert reloaded.engine.params['fill_window_s'] == 2.0
+    assert load_layout(cfg) == updated
+
+
+def test_wafer_calibration_hot_updates_without_triggering_sop_or_alarms():
+    rig = Rig(FakeClock())
+    rig.show(set())
+
+    # 进入标定：单帧即时反馈有片，但绝不开启节拍、不触发告警
+    rig.engine.set_calibrating(True)
+    new_layout = default_layout().with_anchor(0, 120, 240)
+    rig.engine.set_layout(new_layout)
+    result = rig.show({0, 2}, frames=1)
+    assert result.sop.idle and not rig.alarms
+    assert result.hud == (('标定中', '2 / 8'),)
+    assert result.indicators[0].tone == 'ok' and result.indicators[1].tone == 'neutral'
+    first_box = result.overlays[0]
+    assert isinstance(first_box, Box)
+    assert first_box.x0 == pytest.approx((120 - new_layout.half_w) / new_layout.frame_w)
+
+    # 长时间停留也不会产生超时告警
+    result = rig.show({0}, frames=50)
+    assert not rig.alarms and not result.sop.halted
+
+    # 退出标定后恢复正常节拍逻辑
+    rig.engine.set_calibrating(False)
+    rig.show(set())
+    result = rig.show(ALL)
+    assert result.sop.cycle_index == 1 and result.sop.current == 1

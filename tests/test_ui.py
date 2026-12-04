@@ -4,14 +4,18 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 pytest.importorskip('PySide6')
 
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtGui import QKeyEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from livesop.core.config import load_config  # noqa: E402
 from livesop.core.host import LiveHost  # noqa: E402
+from livesop.core.wafer_slots import load_layout  # noqa: E402
 from livesop.ui.main_window import MainWindow  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +77,103 @@ def test_workbench_shows_frames_overlays_and_handles_buttons(app, tmp_path):
 
         window.set_view('board')
         assert not window.debug_button.isVisible() and window.alarm_button.isVisible()
+        assert not window.calibrate_button.isVisible()
         assert window.source_picker.isVisible() and window.strip.isVisible()
+    finally:
+        assert window.shutdown()
+
+
+def test_wafer_calibration_drawer_edits_freezes_and_saves(app, tmp_path):
+    cfg = tmp_path / 'configs' / 'wafer.yaml'
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        'title: 出片测试\n'
+        'view: workbench\n'
+        'display_fps: 25\n'
+        'channels:\n'
+        '  main: {label: 出片工位, source: "synthetic:"}\n'
+        'engine:\n'
+        '  kind: wafer\n'
+        '  params:\n'
+        '    frame: [1280, 720]\n'
+        '    box: [18, 4, 48]\n'
+        '    anchors:\n'
+        '      - [300, 490]\n'
+        '      - [390, 490]\n'
+        '      - [480, 490]\n'
+        '      - [570, 490]\n'
+        '      - [660, 490]\n'
+        '      - [750, 490]\n'
+        '      - [840, 490]\n'
+        '      - [930, 490]\n'
+        'sop:\n'
+        '  steps:\n'
+        '    - {name: eject, label: 出片, timeout_s: 10}\n'
+        '    - {name: pick, label: 取片, timeout_s: 60}\n'
+        'alarms:\n'
+        '  directory: alarms\n',
+        encoding='utf-8',
+    )
+    config = load_config(cfg)
+    host = LiveHost(config)
+    # 避免单测依赖 ONNX 文件
+    host.channels['main'].engine.predict = lambda _image: np.tile(np.array([[0.2, 0.8]], np.float32), (8, 1))
+    host.start()
+    window = MainWindow(host, view='workbench')
+    window.resize(1280, 800)
+    window.show()
+    try:
+        assert pump(app, 5, lambda: window.canvas.shown_seq > 0)
+        assert window.calibrate_button.isVisible()
+
+        window.calibrate_button.click()
+        app.processEvents()
+        assert window.calibration_panel.isVisible()
+        assert window.canvas.geometry().right() < window.calibration_panel.geometry().left()
+        assert host.channels['main'].is_calibrating()
+        assert window.canvas._calib_layout is not None
+
+        # 定格画面
+        window.calibration_panel.freeze_button.click()
+        assert host.is_frozen('main')
+        assert window.calibration_panel.freeze_button.text() == '恢复实时'
+
+        # 通过微调框改 1 号槽 + 键盘右移 5px（Shift+Right）+ 改框尺寸
+        window.calibration_panel.anchor_spins[0][0].setValue(310)
+        assert host.slot_layout('main').anchors[0] == (310, 490)
+        window.canvas.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier))
+        assert host.slot_layout('main').anchors[0] == (315, 490)
+        window.calibration_panel.half_w_spin.setValue(22)
+        assert host.slot_layout('main').half_w == 22
+
+        # 整体平移 + 首尾等分
+        window.calibration_panel.move_all_button.click()
+        window.canvas.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier))
+        assert host.slot_layout('main').anchors[0] == (315, 489)
+        assert host.slot_layout('main').anchors[7] == (930, 489)
+
+        # 保存到 wafer.local.yaml
+        window.calibration_panel.save_button.click()
+        saved = load_layout(cfg)
+        assert saved.anchors[0] == (315, 489)
+        assert saved.half_w == 22
+        assert window.calibration_panel.status_chip.text() == '已保存'
+
+        # 再改一点然后点恢复原值
+        window.calibration_panel.anchor_spins[1][0].setValue(410)
+        assert host.slot_layout('main').anchors[1][0] == 410
+        window.calibration_panel.revert_button.click()
+        assert host.slot_layout('main').anchors[1][0] == saved.anchors[1][0]
+
+        # 无未保存改动时点退出直接关闭并解除定格
+        window.calibration_panel.close_button.click()
+        assert not window.calibration_panel.isVisible()
+        assert not host.channels['main'].is_calibrating()
+        assert not host.is_frozen('main')
+
+        # 看板视图隐藏标定按钮
+        window.set_view('board')
+        assert not window.calibrate_button.isVisible()
     finally:
         assert window.shutdown()
 

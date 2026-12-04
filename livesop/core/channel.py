@@ -22,8 +22,9 @@ from .latest import LatestSlot
 from .meters import FpsMeter
 from .mock_engine import create_engine
 from .reader import StreamReader, StreamState, StreamStatus
+from .recorder import ChannelRecorder, RecordingSettings
 from .sop import StepSpec
-from .sources import FramePacket
+from .sources import FramePacket, RtspOptions
 from .wafer_slots import SlotLayout
 
 logger = logging.getLogger('livesop.channel')
@@ -59,6 +60,8 @@ class LiveChannel:
         hold_on_ng: bool = True,
         base_dir: Path | None,
         alarms: AlarmBook,
+        recording: RecordingSettings | None = None,
+        rtsp: RtspOptions | None = None,
         on_change: Callable[[], None] = lambda: None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -74,6 +77,8 @@ class LiveChannel:
         self._hold_on_ng = hold_on_ng
         self._engine_config = engine
         self.engine = create_engine(engine.kind)
+        rec_settings = recording or RecordingSettings((base_dir or Path('.')) / 'data' / 'recordings')
+        self.recorder = ChannelRecorder(config.name, rec_settings, clock=clock, on_change=on_change)
         self.reader = StreamReader(
             config.name,
             config.source,
@@ -84,6 +89,8 @@ class LiveChannel:
             reconnect_max_s=config.reconnect_max_s,
             clock=clock,
             on_state=self._on_stream_state,
+            on_frame=self._on_raw_frame,
+            rtsp_options=rtsp,
         )
         self._meter = FpsMeter(clock=clock)
         self._lock = threading.Lock()
@@ -127,6 +134,10 @@ class LiveChannel:
             self.engine.stop()
         except Exception:  # noqa: BLE001
             logger.exception('通道 %s：停止引擎出错', self.name)
+        try:
+            self.recorder.close(max(0.5, deadline - self._clock()))
+        except Exception:  # noqa: BLE001
+            logger.exception('通道 %s：关闭录像出错', self.name)
         return reader_stopped and not (self._thread is not None and self._thread.is_alive())
 
     # ------------------------------------------------------------------ 操作
@@ -139,8 +150,27 @@ class LiveChannel:
         self.set_frozen(False)
         self.reader.switch_source(spec)
 
+    def reconnect_now(self) -> None:
+        logger.info('通道 %s：手动触发立即重连', self.name)
+        self.reader.reconnect_now()
+
     def simulate_loss(self, down_s: float = 2.0) -> None:
         self.reader.simulate_loss(down_s)
+
+    def recording_settings(self) -> RecordingSettings:
+        return self.recorder.settings()
+
+    def update_recording(self, settings: RecordingSettings) -> None:
+        self.recorder.configure(settings)
+
+    def recording_status(self) -> dict:
+        return self.recorder.status_dict()
+
+    def rtsp_options(self) -> RtspOptions:
+        return self.reader.rtsp_options()
+
+    def update_rtsp_options(self, options: RtspOptions, *, reconnect: bool = True) -> None:
+        self.reader.update_rtsp_options(options, reconnect=reconnect)
 
     def display_frame(self) -> tuple[int, FramePacket] | None:
         """供显示线程读取的最新帧；定格时始终返回定格的那一帧。"""
@@ -213,6 +243,9 @@ class LiveChannel:
 
     # ------------------------------------------------------------------ 线程
 
+    def _on_raw_frame(self, packet: FramePacket) -> None:
+        self.recorder.submit_raw(packet, fps_hint=self.reader.status().fps)
+
     def _on_stream_state(self, status: StreamStatus) -> None:
         # 没有画面就没法判断：断流期间 SOP 停止计时，免得重连的那段时间被算成超时。
         self.engine.command(EngineCommand('resume' if status.state == StreamState.CONNECTED else 'pause'))
@@ -269,6 +302,11 @@ class LiveChannel:
                 self._meter.tick()
                 with self._lock:
                     self._latency_ms = (self._clock() - frame.captured_at) * 1000.0
+                self.recorder.submit_predicted(
+                    frame,
+                    result,
+                    fps_hint=self._meter.fps() or self.reader.status().fps,
+                )
             self.results.put(result)
             if reprocessed_frozen:
                 self._on_change()

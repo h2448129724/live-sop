@@ -151,3 +151,47 @@ def test_unknown_spec_keeps_retrying_without_crashing():
         assert '不认识' in reader.status().detail
     finally:
         assert reader.stop(2.0)
+
+
+def test_switch_source_interrupts_blocked_open():
+    gate = threading.Event()
+
+    class HangingOpenSource(FakeSource):
+        def open(self):
+            self.opens += 1
+            gate.wait(5.0)
+            raise SourceError('连接超时')
+
+    slow = HangingOpenSource('slow-rtsp')
+    fast = FakeSource('fast-file')
+    reader, slot = make_reader({'a': slow, 'b': fast})
+    reader.start()
+    try:
+        assert wait_until(lambda: reader.status().state == StreamState.CONNECTING)
+        started = time.monotonic()
+        reader.switch_source('b')
+        assert wait_until(
+            lambda: reader.status().state == StreamState.CONNECTED and reader.status().source_label == 'fast-file'
+        )
+        assert time.monotonic() - started < 1.5
+        assert slot.seq > 0
+    finally:
+        gate.set()
+        reader.stop(2.0)
+
+
+def test_reconnect_now_and_on_frame_hook():
+    seen = []
+    source = FakeSource('a')
+    reader, _slot = make_reader({'a': source}, on_frame=seen.append)
+    reader.start()
+    try:
+        assert wait_until(lambda: len(seen) >= 3)
+        reader.simulate_loss(10.0)
+        assert wait_until(lambda: reader.status().state == StreamState.RECONNECTING)
+        started = time.monotonic()
+        reader.reconnect_now()
+        assert wait_until(lambda: reader.status().state == StreamState.CONNECTED and source.opens == 2)
+        assert time.monotonic() - started < 1.5
+    finally:
+        reader.stop(2.0)

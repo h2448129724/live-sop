@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +15,9 @@ from typing import Any
 
 import yaml
 
+from .recorder import RecordingSettings
 from .sop import StepSpec
+from .sources import RTSP_TRANSPORTS, RtspOptions
 
 VIEWS = ('board', 'workbench', 'grid')
 
@@ -72,6 +76,10 @@ class LiveConfig:
     fullscreen: bool = False
     #: NG / 超时时 SOP 停住等人工；``false`` 只报警、自动进下一轮。
     hold_on_ng: bool = True
+    #: 录像默认设置（可在界面「设置」里随时开关、修改）。
+    recording: RecordingSettings = field(default_factory=lambda: RecordingSettings(Path('data/recordings')))
+    #: RTSP 拉流参数（传输协议、超时、低延迟缓冲）。
+    rtsp: RtspOptions = field(default_factory=RtspOptions)
 
 
 def deep_merge(base: Mapping, override: Mapping) -> dict:
@@ -254,6 +262,40 @@ def load_config(path: str | Path) -> LiveConfig:
         _number(alarms_raw.get('throttle_s', 10.0), 'alarms.throttle_s', minimum=0),
     )
 
+    rec_raw = _mapping(raw.get('recording'), 'recording')
+    rec_dir_raw = rec_raw.get('directory', 'recordings')
+    rec_dir_path = Path(str(rec_dir_raw)).expanduser()
+    if not rec_dir_path.is_absolute():
+        rec_dir_path = data_dir / rec_dir_path
+    record_raw = rec_raw.get('record_raw', False)
+    if not isinstance(record_raw, bool):
+        raise ConfigError(f'recording.record_raw 应为 true / false，实际为 {record_raw!r}')
+    record_predicted = rec_raw.get('record_predicted', False)
+    if not isinstance(record_predicted, bool):
+        raise ConfigError(f'recording.record_predicted 应为 true / false，实际为 {record_predicted!r}')
+    recording = RecordingSettings(
+        directory=rec_dir_path,
+        record_raw=record_raw,
+        record_predicted=record_predicted,
+        fps=_number(rec_raw.get('fps', 0.0), 'recording.fps', minimum=0.0),
+        segment_minutes=_number(rec_raw.get('segment_minutes', 30.0), 'recording.segment_minutes', minimum=0.0),
+    )
+
+    rtsp_raw = _mapping(raw.get('rtsp'), 'rtsp')
+    transport = str(rtsp_raw.get('transport', 'tcp')).strip().lower()
+    if transport not in RTSP_TRANSPORTS:
+        raise ConfigError(f'rtsp.transport 应为 {RTSP_TRANSPORTS} 之一，实际为 {transport!r}')
+    low_latency = rtsp_raw.get('low_latency', True)
+    if not isinstance(low_latency, bool):
+        raise ConfigError(f'rtsp.low_latency 应为 true / false，实际为 {low_latency!r}')
+    rtsp = RtspOptions(
+        transport=transport,
+        open_timeout_ms=int(_number(rtsp_raw.get('open_timeout_ms', 5000), 'rtsp.open_timeout_ms', minimum=500)),
+        read_timeout_ms=int(_number(rtsp_raw.get('read_timeout_ms', 5000), 'rtsp.read_timeout_ms', minimum=500)),
+        low_latency=low_latency,
+        buffer_size=int(_number(rtsp_raw.get('buffer_size', 1), 'rtsp.buffer_size', minimum=1)),
+    )
+
     return LiveConfig(
         path,
         base_dir,
@@ -268,7 +310,38 @@ def load_config(path: str | Path) -> LiveConfig:
         data_dir,
         fullscreen,
         hold_on_ng,
+        recording,
+        rtsp,
     )
+
+
+def save_local_override(config_path: Path, patch: Mapping[str, Any]) -> Path:
+    """将部分设置深合并写入同目录 ``<名字>.local.yaml``（保留已有本机覆盖，原子替换）。"""
+
+    resolved = Path(config_path).expanduser().resolve()
+    target = resolved.with_name(f'{resolved.stem}.local.yaml')
+    existing: dict[str, Any] = {}
+    if target.is_file():
+        loaded = yaml.safe_load(target.read_text(encoding='utf-8')) or {}
+        if not isinstance(loaded, Mapping):
+            raise ConfigError(f'{target.name} 应为映射（键: 值）')
+        existing = dict(loaded)
+    merged = deep_merge(existing, patch)
+    header = '# 本机覆盖配置（不进仓库），与同名配置文件深合并。\n'
+    text = header + yaml.safe_dump(merged, allow_unicode=True, sort_keys=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp', dir=target.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
 
 
 __all__ = [
@@ -277,8 +350,11 @@ __all__ = [
     'ConfigError',
     'EngineConfig',
     'LiveConfig',
+    'RecordingSettings',
+    'RtspOptions',
     'SourceChoice',
     'VIEWS',
     'deep_merge',
     'load_config',
+    'save_local_override',
 ]

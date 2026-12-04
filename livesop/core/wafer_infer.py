@@ -56,13 +56,24 @@ class SlotPredictor:
 def _cuda_runtime_ready() -> bool:
     """onnxruntime 的 CUDA 包还要另备 cuDNN。缺了就用 CPU，避免刷一屏报错。"""
 
-    try:
-        import ctypes
+    import ctypes
+    import sys
 
-        ctypes.WinDLL('cudnn64_9.dll')
-    except (OSError, AttributeError):
+    if sys.platform == 'win32':
+        names = ('cudnn64_9.dll', 'cudnn64_8.dll')
+        loader = getattr(ctypes, 'WinDLL', None)
+    else:
+        names = ('libcudnn.so.9', 'libcudnn.so.8', 'libcudnn.so')
+        loader = ctypes.CDLL
+    if loader is None:
         return False
-    return True
+    for name in names:
+        try:
+            loader(name)
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def _batch(crops: np.ndarray) -> np.ndarray:

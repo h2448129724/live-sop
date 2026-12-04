@@ -58,9 +58,19 @@ QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: #364052; }
 QPushButton#primary {{ background: #1f6feb; border-color: #388bfd; color: #ffffff; font-weight: 600; }}
 QPushButton#primary:hover {{ background: #388bfd; }}
 QPushButton#primary:disabled {{ background: #232833; border-color: #353c48; color: {TEXT_MUTED}; font-weight: normal; }}
+QLineEdit {{ background: #232833; border: 1px solid #353c48; border-radius: 6px; padding: 4px 8px; selection-background-color: #1f6feb; }}
+QLineEdit:focus {{ border-color: #58a6ff; }}
+QCheckBox {{ spacing: 8px; background: transparent; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #485263; border-radius: 4px; background: #232833; }}
+QCheckBox::indicator:hover {{ border-color: #58a6ff; }}
+QCheckBox::indicator:checked {{ background: #1f6feb; border-color: #388bfd; }}
+QTabWidget::pane {{ border: 1px solid {BORDER}; border-radius: 8px; background: {BACKGROUND}; top: -1px; }}
+QTabBar::tab {{ background: #1b1f26; border: 1px solid {BORDER}; border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; padding: 6px 14px; margin-right: 4px; color: {TEXT_MUTED}; }}
+QTabBar::tab:selected {{ background: {BACKGROUND}; color: {TEXT}; font-weight: 600; border-color: #3a4250; }}
+QTabBar::tab:hover:!selected {{ color: {TEXT}; background: #232833; }}
 QListWidget {{ background: transparent; border: none; }}
-QListWidget::item {{ border-bottom: 1px solid {BORDER}; }}
-QListWidget::item:selected {{ background: #222833; }}
+QListWidget::item {{ border-bottom: 1px solid {BORDER}; padding: 6px 8px; }}
+QListWidget::item:selected {{ background: #263144; border-radius: 4px; }}
 QProgressBar {{ background: #2a2f38; border: none; border-radius: 2px; max-height: 4px; }}
 QProgressBar::chunk {{ background: {TONE_COLOR['accent']}; border-radius: 2px; }}
 QStatusBar {{ color: {TEXT_MUTED}; }}

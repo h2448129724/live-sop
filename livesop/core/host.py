@@ -15,10 +15,11 @@ from typing import Any
 
 from .alarms import AlarmBook
 from .channel import LiveChannel
-from .config import LiveConfig
+from .config import LiveConfig, save_local_override
 from .engine import EngineResult
 from .reader import StreamState
-from .sources import FramePacket, menu_label
+from .recorder import RecordingSettings
+from .sources import FramePacket, RtspOptions, menu_label
 from .wafer_slots import SlotLayout, local_config_path, save_layout_override
 
 logger = logging.getLogger('livesop.host')
@@ -48,6 +49,8 @@ class LiveHost:
             clock=clock,
             on_change=self._changed,
         )
+        self._recording = config.recording
+        self._rtsp = config.rtsp
         self.channels: dict[str, LiveChannel] = {
             channel.name: LiveChannel(
                 channel,
@@ -57,6 +60,8 @@ class LiveHost:
                 engine=config.engine,
                 base_dir=config.base_dir,
                 alarms=self.alarms,
+                recording=config.recording,
+                rtsp=config.rtsp,
                 on_change=self._changed,
                 clock=clock,
             )
@@ -199,6 +204,7 @@ class LiveHost:
             'indicators': [(item.label, item.tone, item.value) for item in result.indicators] if result else [],
             'frozen': channel.is_frozen(),
             'calibrating': calibrating,
+            'recording': channel.recording_status(),
             'sop': {
                 'steps': steps,
                 'cycle_index': sop.cycle_index if sop else 0,
@@ -242,8 +248,76 @@ class LiveHost:
     def switch_source(self, channel: str, spec: str) -> None:
         self.channels[channel].switch_source(spec)
 
+    def reconnect(self, channel: str) -> None:
+        self.channels[channel].reconnect_now()
+
     def simulate_loss(self, channel: str, down_s: float = 2.0) -> None:
         self.channels[channel].simulate_loss(down_s)
+
+    # ------------------------------------------------------------------ 录像与 RTSP 设置
+
+    def recording_settings(self, channel: str | None = None) -> RecordingSettings:
+        if channel is not None and channel in self.channels:
+            return self.channels[channel].recording_settings()
+        with self._lock:
+            return self._recording
+
+    def update_recording(self, settings: RecordingSettings, *, channel: str | None = None) -> None:
+        with self._lock:
+            if channel is None:
+                self._recording = settings
+        targets = (
+            [self.channels[channel]]
+            if (channel is not None and channel in self.channels)
+            else list(self.channels.values())
+        )
+        for ch in targets:
+            ch.update_recording(settings)
+        self._changed()
+
+    def rtsp_options(self) -> RtspOptions:
+        with self._lock:
+            return self._rtsp
+
+    def update_rtsp_options(self, options: RtspOptions, *, reconnect: bool = True) -> None:
+        with self._lock:
+            self._rtsp = options
+        for ch in self.channels.values():
+            ch.update_rtsp_options(options, reconnect=reconnect)
+        self._changed()
+
+    def save_settings_override(
+        self,
+        *,
+        recording: RecordingSettings | None = None,
+        rtsp: RtspOptions | None = None,
+    ) -> Path:
+        patch: dict[str, Any] = {}
+        if recording is not None:
+            rec_dir = recording.directory
+            try:
+                rel = rec_dir.resolve().relative_to(self.config.data_dir.resolve())
+                dir_str = str(rel)
+            except ValueError:
+                dir_str = str(rec_dir)
+            patch['recording'] = {
+                'directory': dir_str,
+                'record_raw': recording.record_raw,
+                'record_predicted': recording.record_predicted,
+                'fps': recording.fps,
+                'segment_minutes': recording.segment_minutes,
+            }
+        if rtsp is not None:
+            patch['rtsp'] = {
+                'transport': rtsp.transport,
+                'open_timeout_ms': rtsp.open_timeout_ms,
+                'read_timeout_ms': rtsp.read_timeout_ms,
+                'low_latency': rtsp.low_latency,
+                'buffer_size': rtsp.buffer_size,
+            }
+        saved = save_local_override(self.config.path, patch)
+        logger.info('已保存本机设置到 %s', saved)
+        return saved
 
     def acknowledge(self, alarm_id: int) -> None:
         self.alarms.acknowledge(alarm_id)

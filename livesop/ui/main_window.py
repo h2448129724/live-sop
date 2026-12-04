@@ -38,6 +38,7 @@ from .calibration_panel import CalibrationPanel
 from .display_prep import DisplayPrep
 from .gui_thread import gui_thread
 from .panels import AlarmPanel, DebugBar, SnapshotDialog, SopPanel, card, chip, set_chip
+from .settings_dialog import SettingsDialog
 from .sop_strip import SopStrip
 from .source_picker import SourcePicker
 from .theme import alarm_button_style
@@ -162,12 +163,24 @@ class MainWindow(QMainWindow):
         self.channel_box.setVisible(len(self._names) > 1)
         top.addWidget(self.channel_box)
         top.addSpacing(8)
-        self.source_picker = SourcePicker()
-        self.source_picker.switch_source.connect(lambda spec: self.host.switch_source(self._focus, spec))
+        self.source_picker = SourcePicker(
+            base_dir=self.host.config.base_dir,
+            rtsp_options_provider=self.host.rtsp_options,
+        )
+        self.source_picker.switch_source.connect(self._on_switch_source)
+        self.source_picker.rtsp_options_changed.connect(
+            lambda opts: self.host.update_rtsp_options(opts, reconnect=False)
+        )
         top.addWidget(self.source_picker)
         top.addSpacing(8)
         self.stream_chip = chip()
         top.addWidget(self.stream_chip)
+        self.rec_button = QPushButton('● 录像中')
+        self.rec_button.setStyleSheet(alarm_button_style('ng'))
+        self.rec_button.setToolTip('录像进行中，点击打开录像设置')
+        self.rec_button.clicked.connect(lambda: self.open_settings(initial_tab=0))
+        self.rec_button.hide()
+        top.addWidget(self.rec_button)
         top.addStretch(1)
         self.alarm_button = QPushButton('告警')
         self.alarm_button.setCheckable(True)
@@ -184,6 +197,10 @@ class MainWindow(QMainWindow):
         self.calibrate_button.setToolTip('拖动画面或微调坐标标定 8 个槽口锚点，保存到本机覆盖配置')
         self.calibrate_button.clicked.connect(self._on_calibrate_button_clicked)
         top.addWidget(self.calibrate_button)
+        self.settings_button = QPushButton('设置')
+        self.settings_button.setToolTip('录像开关（原始视频 / 预测视频）与 RTSP 拉流参数 (Ctrl+,)')
+        self.settings_button.clicked.connect(lambda: self.open_settings())
+        top.addWidget(self.settings_button)
         top.addSpacing(12)
         self.mode_group = QButtonGroup(self)
         self.mode_buttons: dict[str, QPushButton] = {}
@@ -234,6 +251,7 @@ class MainWindow(QMainWindow):
         self.strip = SopStrip()
         self.strip.reset_clicked.connect(lambda: self.host.command(self._focus, 'reset'))
         self.strip.release_clicked.connect(lambda: self.host.command(self._focus, 'release'))
+        self.strip.reconnect_clicked.connect(lambda: self.host.reconnect(self._focus))
         column.addWidget(self.strip)
 
         # 抽屉：盖在页面右侧，不进布局
@@ -502,6 +520,7 @@ class MainWindow(QMainWindow):
         self.source_picker.show_channel(focus)
 
         set_chip(self.stream_chip, focus['state_text'], focus['state_tone'])
+        self._update_recording_indicator(focus.get('recording'))
         pending = view['alarms']['counts'].get('new', 0)
         self.alarm_button.setText(f'告警 {pending}' if pending else '告警')
         tone = 'ng' if pending else ''
@@ -537,15 +556,79 @@ class MainWindow(QMainWindow):
                     top_left=f'{_fps(self._display_meters[name].fps())} FPS',
                     top_right=f'PASS {sop["passed"]} · NG {sop["failed"]}',
                 )
+                notice = '' if channel['state'] == 'connected' else (channel['detail'] or channel['state_text'])
                 cell.canvas.set_placeholder(channel['detail'] or channel['state_text'])
+                cell.canvas.set_connection_notice(notice)
                 cell.canvas.update()
 
         uptime = int(time.monotonic() - self._started_at)
         counts = view['alarms']['counts']
+        rec_summary = self._recording_status_summary(focus.get('recording'))
+        rec_part = f' · {rec_summary}' if rec_summary else ''
         self.status_label.setText(
             f'已运行 {uptime // 3600:02d}:{uptime % 3600 // 60:02d}:{uptime % 60:02d} · '
-            f'{len(channels)} 路 · 告警待确认 {counts.get("new", 0)}'
+            f'{len(channels)} 路 · 告警待确认 {counts.get("new", 0)}{rec_part}'
         )
+
+    def _on_switch_source(self, spec: str) -> None:
+        self.canvas.clear_image()
+        self.canvas.set_result((), 0)
+        self._display_seq.pop(id(self.canvas), None)
+        self._result_seq.pop(id(self.canvas), None)
+        self.host.switch_source(self._focus, spec)
+        self.refresh_panels()
+
+    def create_settings_dialog(self, *, initial_tab: int = 0) -> SettingsDialog:
+        return SettingsDialog(self.host, focus_channel=self._focus, initial_tab=initial_tab, parent=self)
+
+    def open_settings(self, *, initial_tab: int = 0) -> None:
+        dialog = self.create_settings_dialog(initial_tab=initial_tab)
+        dialog.exec()
+        self.refresh_panels()
+
+    def _update_recording_indicator(self, rec: dict | None) -> None:
+        if not rec or not rec.get('any_enabled'):
+            self.rec_button.hide()
+            return
+        parts = []
+        if rec['raw']['enabled']:
+            parts.append('原')
+        if rec['predicted']['enabled']:
+            parts.append('预')
+        tag = '+'.join(parts)
+        text = f'● 录像中 ({tag})' if rec.get('any_active') else f'○ 等待录像 ({tag})'
+        if self.rec_button.text() != text:
+            self.rec_button.setText(text)
+        has_err = bool(rec['raw']['error'] or rec['predicted']['error'])
+        tone = 'warn' if (not rec.get('any_active') and not has_err) else 'ng'
+        if self.rec_button.property('tone') != tone:
+            self.rec_button.setProperty('tone', tone)
+            self.rec_button.setStyleSheet(alarm_button_style(tone))
+        tip_lines = [f'保存目录：{rec["directory"]}']
+        if rec['raw']['enabled']:
+            tip_lines.append(
+                f'原始视频：{rec["raw"]["frames"]} 帧'
+                + (f'（异常：{rec["raw"]["error"]}）' if rec['raw']['error'] else '')
+            )
+        if rec['predicted']['enabled']:
+            tip_lines.append(
+                f'预测视频：{rec["predicted"]["frames"]} 帧'
+                + (f'（异常：{rec["predicted"]["error"]}）' if rec['predicted']['error'] else '')
+            )
+        tip_lines.append('点击打开录像设置')
+        self.rec_button.setToolTip('\n'.join(tip_lines))
+        self.rec_button.show()
+
+    @staticmethod
+    def _recording_status_summary(rec: dict | None) -> str:
+        if not rec or not rec.get('any_enabled'):
+            return ''
+        parts = []
+        if rec['raw']['enabled']:
+            parts.append(f'原始 {rec["raw"]["frames"]} 帧')
+        if rec['predicted']['enabled']:
+            parts.append(f'预测 {rec["predicted"]["frames"]} 帧')
+        return '录像：' + ' / '.join(parts)
 
     def _apply_hud(self, canvas: VideoCanvas, channel: dict) -> None:
         if self._view == 'board':  # 看板只看画面和状态条
@@ -562,7 +645,9 @@ class MainWindow(QMainWindow):
                 top_right='',
                 bottom_left='',
             )
+        notice = '' if channel['state'] == 'connected' else (channel['detail'] or channel['state_text'])
         canvas.set_placeholder(channel['detail'] or channel['state_text'])
+        canvas.set_connection_notice(notice)
         canvas.update()
 
     def _open_snapshot(self, alarm_id: int) -> None:
@@ -581,6 +666,8 @@ class MainWindow(QMainWindow):
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_F11:
             self.toggle_fullscreen()
+        elif event.key() == Qt.Key.Key_Comma and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self.open_settings()
         elif event.key() == Qt.Key.Key_Escape and self.isFullScreen():
             self.showNormal()
         elif event.key() == Qt.Key.Key_Escape and self._drawer == 'calibrate':

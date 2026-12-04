@@ -131,66 +131,90 @@ def pump(app, seconds, until):
 
 
 def channel(name='main', spec='synthetic:', sources=(('synthetic:', '合成画面'),)):
-    return {'name': name, 'spec': spec, 'sources': list(sources)}
+    return {'name': name, 'label': name, 'spec': spec, 'sources': list(sources)}
 
 
-def specs_of(picker):
-    return [picker.combo.itemData(i) for i in range(picker.combo.count()) if picker.combo.itemText(i)]
-
-
-def test_source_picker_search_credentials_and_custom(app):
-    from livesop.ui.source_picker import CUSTOM, SourcePicker
+def test_source_picker_modal_presets_file_rtsp_and_discovery(app, tmp_path):
+    from livesop.core.sources import RtspOptions, RtspProbeResult
+    from livesop.ui.source_picker import SourcePicker
 
     network = parse_onvif_reply(ONVIF_MATCH)
     report = DiscoveryReport([FoundCamera('hik:DA0001', '海康 · DA0001', 'hik_area'), network])
-    answers = {'credentials': None, 'custom': None}
+    probe_calls = []
+
+    def fake_probe(url, opts):
+        probe_calls.append((url, opts))
+        return RtspProbeResult(True, '连接成功（1280×720 · 25 FPS · TCP · 80 ms）', 1280, 720, 25.0, 80.0, 'tcp')
+
     picker = SourcePicker(
+        base_dir=tmp_path,
         search=lambda: report,
-        ask_credentials=lambda _parent, address: answers['credentials'],
-        ask_custom=lambda _parent: answers['custom'],
+        probe=fake_probe,
+        browse_file=lambda _parent, _dir: str(tmp_path / 'clip.mp4'),
     )
     picker.show_channel(channel())
-    assert specs_of(picker) == ['synthetic:', CUSTOM]
+    assert '合成画面' in picker.pick_button.text()
     switched = []
     picker.switch_source.connect(switched.append)
+    rtsp_changed = []
+    picker.rtsp_options_changed.connect(rtsp_changed.append)
+
+    # 1. 打开弹窗：搜索相机 → 双击网络摄像机自动带入 RTSP 页 → 填密码 → 测试连接 → 切换
+    dialog = picker.create_dialog()
     finished = []
-    picker.search_finished.connect(lambda: finished.append(True))
-
-    picker.search_button.click()
-    assert not picker.search_button.isEnabled()
+    dialog.search_finished.connect(lambda: finished.append(True))
+    dialog.search_button.click()
+    assert not dialog.search_button.isEnabled()
     assert pump(app, 3, lambda: finished)
-    assert picker.search_button.isEnabled()
-    assert specs_of(picker) == ['synthetic:', 'hik:DA0001', network.spec, CUSTOM]
-    assert '海康面阵相机 1 台' in picker.summary.toolTip()
+    assert dialog.search_button.isEnabled()
+    assert dialog.found_list.count() == 2
+    assert '海康面阵相机 1 台' in dialog.search_summary.text()
 
-    # 海康面阵相机：选中即切
-    picker.combo.activated.emit(1)
-    assert switched == ['hik:DA0001']
+    # 双击搜索到的网络摄像机 → 跳转到 RTSP 页并预填 IP / 路径
+    dialog._on_found_activated(dialog.found_list.item(1))
+    assert dialog.tabs.currentIndex() == 1
+    assert dialog.rtsp_host.text() == '192.168.1.64'
+    assert dialog.rtsp_path.text() == '/Streaming/Channels/102'
 
-    # 网络摄像机：问账号密码；取消就不切
-    index = specs_of(picker).index(network.spec)
-    picker.combo.activated.emit(index)
-    assert switched == ['hik:DA0001']
-    answers['credentials'] = ('admin', 'p@ss')
-    picker.combo.activated.emit(index)
-    live = 'rtsp://admin:p@ss@192.168.1.64:554/Streaming/Channels/102'
-    assert switched[-1] == live
-    # 列表里没有它：顶上占一项，名字里不带密码
-    assert picker.combo.itemData(0) == live and 'p@ss' not in picker.combo.itemText(0)
-    assert picker.combo.currentIndex() == 0
+    # 填带特殊字符的密码，测试连接（后台异步）
+    dialog.rtsp_password.setText('p@ss')
+    dialog._sync_fields_to_url()
+    probed = []
+    dialog.probe_finished.connect(lambda: probed.append(True))
+    dialog.test_rtsp_button.click()
+    assert pump(app, 3, lambda: probed)
+    assert probe_calls and 'p%40ss' in probe_calls[-1][0]
+    assert dialog.probe_chip.text() == '连接正常'
 
-    # 自定义…
-    picker.combo.activated.emit(picker.combo.findData(CUSTOM))
-    assert switched[-1] == live  # 取消
-    answers['custom'] = 'usb:1'
-    picker.combo.activated.emit(picker.combo.findData(CUSTOM))
-    assert switched[-1] == 'usb:1'
+    # 修改传输协议为 auto 并点击切换
+    auto_idx = dialog.rtsp_transport.findData('auto')
+    dialog.rtsp_transport.setCurrentIndex(auto_idx)
+    dialog._on_apply()
+    chosen = picker.apply_dialog_result(dialog)
+    assert chosen == 'rtsp://admin:p%40ss@192.168.1.64:554/Streaming/Channels/102'
+    assert switched[-1] == chosen
+    assert rtsp_changed and rtsp_changed[-1] == RtspOptions(transport='auto')
+    assert 'p%40ss' not in picker.pick_button.text() and 'p@ss' not in picker.pick_button.text()
+    dialog.deleteLater()
 
-    # 通道真切过去之后，列表停在正在用的那项；换通道后搜到的相机还在
-    picker.show_channel(channel(spec='hik:DA0001'))
-    assert picker.combo.currentData() == 'hik:DA0001'
-    picker.show_channel(channel(name='other', spec='usb:0', sources=[('usb:0', 'USB · 0')]))
-    assert specs_of(picker) == ['usb:0', 'hik:DA0001', network.spec, CUSTOM]
+    # 2. 再次打开弹窗：本地浏览文件 + 搜索结果跨弹窗保留
+    dialog2 = picker.create_dialog()
+    assert dialog2.found_list.count() == 2
+    dialog2.browse_button.click()
+    assert dialog2.file_path_edit.text().endswith('clip.mp4')
+    dialog2.play_file_button.click()
+    chosen2 = picker.apply_dialog_result(dialog2)
+    assert chosen2 == f'file:{tmp_path / "clip.mp4"}'
+    assert switched[-1] == chosen2
+    dialog2.deleteLater()
+
+    # 3. 切到搜索到的海康面阵相机
+    dialog3 = picker.create_dialog()
+    dialog3._on_found_activated(dialog3.found_list.item(0))
+    chosen3 = picker.apply_dialog_result(dialog3)
+    assert chosen3 == 'hik:DA0001'
+    dialog3.deleteLater()
+
     picker.deleteLater()
 
 
@@ -201,9 +225,12 @@ def test_source_picker_search_error_is_shown(app):
         raise OSError('网卡坏了')
 
     picker = SourcePicker(search=boom)
+    picker.show_channel(channel())
+    dialog = picker.create_dialog()
     finished = []
-    picker.search_finished.connect(lambda: finished.append(True))
-    picker.start_search()
+    dialog.search_finished.connect(lambda: finished.append(True))
+    dialog.start_search()
     assert pump(app, 3, lambda: finished)
-    assert '网卡坏了' in picker.summary.toolTip()
+    assert '网卡坏了' in dialog.search_summary.text()
+    dialog.deleteLater()
     picker.deleteLater()

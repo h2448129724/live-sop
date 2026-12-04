@@ -18,14 +18,75 @@ from __future__ import annotations
 import math
 import os
 import re
+import socket
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import quote, unquote, urlsplit
 
 import cv2
 import numpy as np
+
+RTSP_TRANSPORTS = ('tcp', 'udp', 'auto')
+
+#: 常见网络摄像机 RTSP 路径模板：(显示名, 路径)
+RTSP_PRESET_PATHS: tuple[tuple[str, str], ...] = (
+    ('海康 · 子码流 (推荐，低延迟)', '/Streaming/Channels/102'),
+    ('海康 · 主码流 (高清)', '/Streaming/Channels/101'),
+    ('大华 · 子码流', '/cam/realmonitor?channel=1&subtype=1'),
+    ('大华 · 主码流', '/cam/realmonitor?channel=1&subtype=0'),
+    ('宇视 · 子码流', '/media/video2'),
+    ('宇视 · 主码流', '/media/video1'),
+    ('根路径 /', '/'),
+)
+
+_FFMPEG_OPEN_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class RtspOptions:
+    """RTSP 拉流参数：传输协议、超时、低延迟缓冲。"""
+
+    transport: str = 'tcp'  # 'tcp' | 'udp' | 'auto'
+    open_timeout_ms: int = 5000
+    read_timeout_ms: int = 5000
+    low_latency: bool = True
+    buffer_size: int = 1
+
+    def __post_init__(self) -> None:
+        transport = (self.transport or 'tcp').strip().lower()
+        if transport not in RTSP_TRANSPORTS:
+            raise ValueError(f'RTSP transport 应为 {RTSP_TRANSPORTS} 之一，实际为 {self.transport!r}')
+        object.__setattr__(self, 'transport', transport)
+        object.__setattr__(self, 'open_timeout_ms', max(500, int(self.open_timeout_ms)))
+        object.__setattr__(self, 'read_timeout_ms', max(500, int(self.read_timeout_ms)))
+        object.__setattr__(self, 'low_latency', bool(self.low_latency))
+        object.__setattr__(self, 'buffer_size', max(1, min(10, int(self.buffer_size))))
+
+
+@dataclass(frozen=True, slots=True)
+class RtspUrlParts:
+    scheme: str = 'rtsp'
+    host: str = ''
+    port: int = 554
+    path: str = '/Streaming/Channels/102'
+    user: str = ''
+    password: str = ''
+
+
+@dataclass(frozen=True, slots=True)
+class RtspProbeResult:
+    ok: bool
+    message: str
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    latency_ms: float = 0.0
+    transport: str = ''
 
 
 class SourceError(Exception):
@@ -70,6 +131,124 @@ def mask_url(url: str) -> str:
 
     # 账号密码到主机前最后一个 @ 为止（密码里可能也有 @）。
     return re.sub(r'//[^/]*@', '//***@', url)
+
+
+def build_rtsp_url(
+    host: str,
+    *,
+    port: int = 554,
+    path: str = '/Streaming/Channels/102',
+    user: str = '',
+    password: str = '',
+    scheme: str = 'rtsp',
+) -> str:
+    """把 IP / 端口 / 路径 / 账号密码拼成 RTSP 地址（自动转义密码里的 ``@``、``:``、``#`` 等特殊字符）。"""
+
+    host = host.strip()
+    if not host:
+        raise SourceError('摄像机 IP 或主机名不能为空')
+    scheme = (scheme or 'rtsp').strip().lower()
+    if scheme not in ('rtsp', 'rtsps'):
+        scheme = 'rtsp'
+    clean_path = (path or '/').strip()
+    if not clean_path.startswith('/'):
+        clean_path = '/' + clean_path
+    auth = ''
+    if user or password:
+        u = quote(user, safe='')
+        p = quote(password, safe='')
+        auth = f'{u}:{p}@' if password else f'{u}@'
+    host_part = f'[{host}]' if ':' in host and not host.startswith('[') else host
+    port_part = f':{int(port)}' if port and int(port) > 0 else ''
+    return f'{scheme}://{auth}{host_part}{port_part}{clean_path}'
+
+
+def parse_rtsp_url(url: str) -> RtspUrlParts:
+    """把 RTSP 地址拆成结构体（兼容密码里没转义的 ``@``）。"""
+
+    text = (url or '').strip()
+    if '://' not in text:
+        return RtspUrlParts(host=text)
+    scheme, rest = text.split('://', 1)
+    scheme = scheme.lower() if scheme.lower() in ('rtsp', 'rtsps') else 'rtsp'
+    authority, sep, tail = rest.partition('/')
+    path = '/' + tail if sep else '/'
+    user, password = '', ''
+    host_port = authority
+    if '@' in authority:
+        userinfo, host_port = authority.rsplit('@', 1)
+        if ':' in userinfo:
+            raw_u, raw_p = userinfo.split(':', 1)
+            user, password = unquote(raw_u), unquote(raw_p)
+        else:
+            user = unquote(userinfo)
+    host = host_port
+    port = 554
+    if host_port.startswith('['):
+        end = host_port.find(']')
+        if end > 0:
+            host = host_port[1:end]
+            after = host_port[end + 1 :]
+            if after.startswith(':') and after[1:].isdigit():
+                port = int(after[1:])
+    elif ':' in host_port:
+        h, p = host_port.rsplit(':', 1)
+        if p.isdigit():
+            host, port = h, int(p)
+    return RtspUrlParts(scheme=scheme, host=host, port=port, path=path, user=user, password=password)
+
+
+def _rtsp_host_port(url: str) -> tuple[str, int]:
+    parts = parse_rtsp_url(url)
+    if parts.host:
+        return parts.host, parts.port
+    parsed = urlsplit(url)
+    return parsed.hostname or '', parsed.port or 554
+
+
+def diagnose_rtsp(url: str, *, timeout_s: float = 2.0) -> str | None:
+    """快速用纯 socket 探测 RTSP 连通性与状态码，给出具体失败原因；正常或无法判断时返回 ``None``。"""
+
+    if not url.lower().startswith('rtsp://'):
+        return None
+    parts = parse_rtsp_url(url)
+    if not parts.host:
+        return '地址缺少主机或 IP'
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((parts.host, parts.port), timeout=timeout_s)
+    except TimeoutError:
+        return f'连接 {parts.host}:{parts.port} 超时（设备未开机、IP 不对或不在同一网段）'
+    except ConnectionRefusedError:
+        return f'{parts.host}:{parts.port} 拒绝连接（RTSP 服务未开启或端口不对）'
+    except socket.gaierror:
+        return f'找不到主机 {parts.host}（地址拼写有误）'
+    except OSError as error:
+        return f'网络不可达 {parts.host}:{parts.port}（{error}）'
+    try:
+        sock.settimeout(timeout_s)
+        clean_url = f'rtsp://{parts.host}:{parts.port}{parts.path}'
+        request = f'DESCRIBE {clean_url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n'
+        sock.sendall(request.encode('ascii', 'ignore'))
+        reply = sock.recv(1024).decode('latin1', 'ignore')
+        first_line = reply.splitlines()[0] if reply else ''
+        if ' 401 ' in first_line:
+            return '认证失败（401）：用户名或密码错误'
+        if ' 403 ' in first_line:
+            return '拒绝访问（403）：账号权限不足'
+        if ' 404 ' in first_line:
+            return f'通道路径不存在（404）：请检查路径 {parts.path}'
+        if ' 454 ' in first_line or ' 461 ' in first_line:
+            return f'摄像机不支持当前传输模式（{first_line.strip()}），可尝试在设置里切换 TCP / UDP'
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return None
 
 
 def _as_bgr(frame: np.ndarray) -> np.ndarray:
@@ -156,45 +335,151 @@ class UsbSource:
             capture.release()
 
 
-class RtspSource:
-    """RTSP 摄像头：FFmpeg 后端、走 TCP，打开与读帧都有超时（断网时 ``read`` 不会一直卡住）。"""
+def _ffmpeg_capture_options(transport: str, options: RtspOptions) -> str:
+    pairs = [
+        f'rtsp_transport;{transport}',
+        f'stimeout;{options.open_timeout_ms * 1000}',
+    ]
+    if options.low_latency:
+        pairs.extend(
+            [
+                'fflags;nobuffer',
+                'flags;low_delay',
+                'max_delay;500000',
+                'analyzeduration;1000000',
+                'probesize;1000000',
+            ]
+        )
+        if transport == 'tcp':
+            pairs.append('reorder_queue_size;0')
+    return '|'.join(pairs)
 
-    def __init__(self, url: str, *, open_timeout_ms: int = 5000, read_timeout_ms: int = 5000) -> None:
+
+class RtspSource:
+    """RTSP 摄像头：FFmpeg 后端，支持 TCP/UDP/自动回退、低延迟缓冲、超时控制与失败诊断。"""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        open_timeout_ms: int | None = None,
+        read_timeout_ms: int | None = None,
+        options: RtspOptions | None = None,
+    ) -> None:
+        base = options or RtspOptions()
+        self.options = RtspOptions(
+            transport=base.transport,
+            open_timeout_ms=base.open_timeout_ms if open_timeout_ms is None else open_timeout_ms,
+            read_timeout_ms=base.read_timeout_ms if read_timeout_ms is None else read_timeout_ms,
+            low_latency=base.low_latency,
+            buffer_size=base.buffer_size,
+        )
         self.url = url
         self.label = f'RTSP · {mask_url(url)}'
         self.nominal_fps: float | None = None
-        self.open_timeout_ms = open_timeout_ms
-        self.read_timeout_ms = read_timeout_ms
+        self.open_timeout_ms = self.options.open_timeout_ms
+        self.read_timeout_ms = self.options.read_timeout_ms
+        self.active_transport: str = ''
         self._capture: cv2.VideoCapture | None = None
 
-    def open(self) -> None:
-        # 必须在打开之前设：FFmpeg 在 open 时读这个环境变量。
-        os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
+    def _try_open(self, transport: str) -> cv2.VideoCapture | None:
+        ffmpeg_opts = _ffmpeg_capture_options(transport, self.options)
         params = [
             cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
             self.open_timeout_ms,
             cv2.CAP_PROP_READ_TIMEOUT_MSEC,
             self.read_timeout_ms,
         ]
-        capture = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG, params)
+        # FFmpeg 在 open 时读环境变量：加锁并还原，避免多路同时打开时互相踩。
+        with _FFMPEG_OPEN_LOCK:
+            previous = os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS')
+            os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = ffmpeg_opts
+            try:
+                capture = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG, params)
+            finally:
+                if previous is None:
+                    os.environ.pop('OPENCV_FFMPEG_CAPTURE_OPTIONS', None)
+                else:
+                    os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = previous
         if not capture.isOpened():
             capture.release()
-            raise SourceError(f'连不上摄像头：{mask_url(self.url)}（网络不通、地址或账号密码不对）')
-        self._capture = capture
+            return None
+        capture.set(cv2.CAP_PROP_BUFFERSIZE, self.options.buffer_size)
+        return capture
+
+    def open(self) -> None:
+        transports = ('tcp', 'udp') if self.options.transport == 'auto' else (self.options.transport,)
+        for index, transport in enumerate(transports):
+            capture = self._try_open(transport)
+            if capture is not None:
+                self._capture = capture
+                self.active_transport = transport
+                return
+            # 自动模式：如果诊断出网络不通 / 401 / 404，换 UDP 也没用，直接报错更快。
+            if index == 0 and len(transports) > 1:
+                reason = diagnose_rtsp(self.url, timeout_s=min(2.0, self.open_timeout_ms / 1000.0))
+                if reason is not None and any(
+                    tag in reason for tag in ('超时', '拒绝连接', '不可达', '找不到主机', '401', '403', '404')
+                ):
+                    raise SourceError(f'连不上摄像头：{mask_url(self.url)}（{reason}）')
+        reason = diagnose_rtsp(self.url, timeout_s=min(2.0, self.open_timeout_ms / 1000.0))
+        detail = reason or '网络不通、地址或账号密码不对'
+        raise SourceError(f'连不上摄像头：{mask_url(self.url)}（{detail}）')
 
     def read(self) -> np.ndarray | None:
         capture = self._capture
         if capture is None:
             raise SourceLost('摄像头没有连接')
+        started = time.monotonic()
         ok, frame = capture.read()
-        if not ok:
-            raise SourceLost(f'摄像头断流：{mask_url(self.url)}')
+        if not ok or frame is None or frame.size == 0:
+            # 极快失败（<200ms）可能是单帧解码抖动，立即重试一次再判断流。
+            if time.monotonic() - started < 0.2:
+                ok, frame = capture.read()
+            if not ok or frame is None or frame.size == 0:
+                raise SourceLost(f'摄像头断流：{mask_url(self.url)}')
         return _as_bgr(frame)
 
     def close(self) -> None:
         capture, self._capture = self._capture, None
         if capture is not None:
             capture.release()
+
+
+def probe_rtsp(url: str, *, options: RtspOptions | None = None) -> RtspProbeResult:
+    """测试 RTSP 连通性：尝试打开并读出一帧，返回分辨率、帧率与延迟，或中文失败诊断。"""
+
+    started = time.monotonic()
+    source = RtspSource(url, options=options)
+    try:
+        source.open()
+        frame = source.read()
+        if frame is None:
+            return RtspProbeResult(False, '已连接但未读到画面')
+        height, width = frame.shape[:2]
+        fps = 0.0
+        if source._capture is not None:
+            raw_fps = source._capture.get(cv2.CAP_PROP_FPS)
+            if raw_fps and 1 <= raw_fps <= 240:
+                fps = float(raw_fps)
+        latency_ms = (time.monotonic() - started) * 1000.0
+        proto = (source.active_transport or source.options.transport).upper()
+        fps_text = f' · {fps:.0f} FPS' if fps else ''
+        return RtspProbeResult(
+            True,
+            f'连接成功（{width}×{height}{fps_text} · {proto} · {latency_ms:.0f} ms）',
+            width=width,
+            height=height,
+            fps=fps,
+            latency_ms=latency_ms,
+            transport=source.active_transport,
+        )
+    except (SourceError, SourceLost) as error:
+        return RtspProbeResult(False, str(error))
+    except Exception as error:  # noqa: BLE001
+        return RtspProbeResult(False, f'测试连接出错：{error}')
+    finally:
+        source.close()
 
 
 # ---------------------------------------------------------------------- 合成的演示画面
@@ -316,13 +601,18 @@ def _number(options: dict[str, str], key: str, kind=int):
         raise SourceError(f'视频源参数 {key} 应为数字，实际为 {options[key]!r}') from None
 
 
-def parse_source(spec: str, *, base_dir: Path | None = None) -> FrameSource:
+def parse_source(
+    spec: str,
+    *,
+    base_dir: Path | None = None,
+    rtsp_options: RtspOptions | None = None,
+) -> FrameSource:
     """把配置里的写法变成一个还没打开的视频源；写法不认识时抛 ``SourceError``。"""
 
     spec = (spec or '').strip()
     lowered = spec.lower()
     if lowered.startswith(('rtsp://', 'rtsps://', 'http://', 'https://')):
-        return RtspSource(spec)
+        return RtspSource(spec, options=rtsp_options)
     if lowered.startswith('synthetic'):
         _head, options = _options(spec.partition(':')[2])
         return SyntheticSource(seed=_number(options, 'seed') or 0, fps=_number(options, 'fps', float) or 30.0)
@@ -391,15 +681,24 @@ __all__ = [
     'FramePacket',
     'FrameSource',
     'GLOVE_BGR',
+    'RTSP_PRESET_PATHS',
+    'RTSP_TRANSPORTS',
+    'RtspOptions',
+    'RtspProbeResult',
     'RtspSource',
+    'RtspUrlParts',
     'SYNTHETIC_STATIONS',
     'SourceError',
     'SourceLost',
     'SyntheticSource',
     'UsbSource',
+    'build_rtsp_url',
     'describe_source',
+    'diagnose_rtsp',
     'mask_url',
     'menu_label',
+    'parse_rtsp_url',
     'parse_source',
+    'probe_rtsp',
     'synthetic_hand_position',
 ]

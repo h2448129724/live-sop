@@ -40,6 +40,7 @@ class VideoCanvas(QWidget):
         self._result_seq = 0
         self._hud: dict[str, str] = {}
         self._placeholder = '等待视频…'
+        self._notice = ''
         self._pointer: tuple[float, float] | None = None
         self.shown_seq = 0
         # 槽口标定状态（仅非 compact 画布开启）
@@ -67,6 +68,11 @@ class VideoCanvas(QWidget):
 
     def set_placeholder(self, text: str) -> None:
         self._placeholder = text
+
+    def set_connection_notice(self, text: str) -> None:
+        """断流或正在连接但画布还留着旧帧时，在中央叠加一层半透明提示；已连接时传空字符串。"""
+
+        self._notice = text
 
     def clear_image(self) -> None:
         self._image = None
@@ -133,6 +139,12 @@ class VideoCanvas(QWidget):
                 painter.setOpacity(0.4 if stale else 1.0)
                 self._paint_overlays(painter, rect)
                 painter.setOpacity(1.0)
+            if self._notice:
+                painter.fillRect(QRectF(*rect), QColor(14, 17, 21, 145))
+                font = self._font(10 if self.compact else 13, bold=True)
+                painter.setFont(font)
+                painter.setPen(QColor('#f0f3f6'))
+                painter.drawText(QRectF(*rect), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._notice)
         self._paint_hud(painter)
         painter.end()
 

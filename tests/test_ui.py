@@ -141,7 +141,9 @@ def test_wafer_calibration_drawer_edits_freezes_and_saves(app, tmp_path):
         # 通过微调框改 1 号槽 + 键盘右移 5px（Shift+Right）+ 改框尺寸
         window.calibration_panel.anchor_spins[0][0].setValue(310)
         assert host.slot_layout('main').anchors[0] == (310, 490)
-        window.canvas.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier))
+        window.canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+        )
         assert host.slot_layout('main').anchors[0] == (315, 490)
         window.calibration_panel.half_w_spin.setValue(22)
         assert host.slot_layout('main').half_w == 22
@@ -188,3 +190,70 @@ def test_grid_view_renders_all_channels(app, tmp_path):
         assert pump(app, 3, lambda: window.canvas.shown_seq > 0)
     finally:
         assert window.shutdown()
+
+
+def test_settings_dialog_toggles_recording_and_rtsp(app, tmp_path):
+    cfg = tmp_path / 'configs' / 'demo.yaml'
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        'title: 录像设置测试\n'
+        'view: workbench\n'
+        'display_fps: 25\n'
+        'channels:\n'
+        '  main: {label: 测试通道, source: "synthetic:"}\n'
+        'sop:\n'
+        '  steps: [{name: pick, label: 取件, timeout_s: 20}]\n'
+        'alarms: {directory: alarms}\n',
+        encoding='utf-8',
+    )
+    config = load_config(cfg)
+    host = LiveHost(config)
+    host.start()
+    window = MainWindow(host, view='workbench')
+    window.resize(1280, 800)
+    window.show()
+    try:
+        assert pump(app, 5, lambda: window.canvas.shown_seq > 0)
+        assert not window.rec_button.isVisible()
+        assert window.settings_button.isVisible()
+
+        rec_dir = tmp_path / 'recordings'
+        dialog = window.create_settings_dialog()
+        dialog.raw_checkbox.setChecked(True)
+        dialog.predicted_checkbox.setChecked(True)
+        dialog.dir_edit.setText(str(rec_dir))
+        dialog.fps_spin.setValue(15)
+        auto_idx = dialog.transport_combo.findData('auto')
+        dialog.transport_combo.setCurrentIndex(auto_idx)
+        dialog.save_local_checkbox.setChecked(True)
+        assert dialog.apply_settings()
+        dialog.close()
+        dialog.deleteLater()
+
+        assert host.rtsp_options().transport == 'auto'
+        assert pump(
+            app,
+            4,
+            lambda: (
+                window.rec_button.isVisible()
+                and '原+预' in window.rec_button.text()
+                and host.channel_view('main')['recording']['raw']['frames'] >= 3
+                and host.channel_view('main')['recording']['predicted']['frames'] >= 3
+            ),
+        )
+
+        # 本机覆盖配置已写入并能重新加载
+        reloaded = load_config(cfg)
+        assert reloaded.recording.record_raw and reloaded.recording.record_predicted
+        assert reloaded.rtsp.transport == 'auto'
+
+        # 断流横幅显示立即重连按钮
+        host.simulate_loss('main', 5.0)
+        assert pump(app, 3, lambda: window.strip.mode == 'banner' and window.strip.reconnect_button.isVisible())
+        window.strip.reconnect_button.click()
+        assert pump(app, 4, lambda: host.channel_view('main')['state'] == 'connected')
+    finally:
+        assert window.shutdown()
+
+    assert list(rec_dir.rglob('*_raw_*'))
+    assert list(rec_dir.rglob('*_pred_*'))

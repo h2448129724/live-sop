@@ -137,29 +137,164 @@ def to_normalized(px: float, py: float, rect: tuple[float, float, float, float])
     return nx, ny
 
 
+def _draw_dashed_line(
+    canvas: np.ndarray,
+    p0: tuple[int, int],
+    p1: tuple[int, int],
+    color: tuple[int, int, int],
+    thickness: int,
+    dash: int = 10,
+    gap: int = 6,
+) -> None:
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    length = math.hypot(dx, dy)
+    if length < 1.0:
+        return
+    ux, uy = dx / length, dy / length
+    step = max(2, dash + gap)
+    pos = 0.0
+    while pos < length:
+        end = min(length, pos + dash)
+        s = (round(p0[0] + ux * pos), round(p0[1] + uy * pos))
+        e = (round(p0[0] + ux * end), round(p0[1] + uy * end))
+        cv2.line(canvas, s, e, color, thickness, cv2.LINE_AA)
+        pos += step
+
+
+def _draw_label_badge(
+    canvas: np.ndarray,
+    origin: tuple[int, int],
+    text: str,
+    color: tuple[int, int, int],
+    font_scale: float = 0.55,
+) -> None:
+    ascii_text = text.encode('ascii', 'ignore').decode().strip()
+    if not ascii_text:
+        return
+    (tw, th), baseline = cv2.getTextSize(ascii_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 2)
+    h, w = canvas.shape[:2]
+    pad_x, pad_y = 5, 3
+    x0 = max(0, min(w - tw - 2 * pad_x, origin[0]))
+    y1 = max(th + 2 * pad_y, min(h - 1, origin[1]))
+    y0 = max(0, y1 - th - 2 * pad_y)
+    x1 = min(w - 1, x0 + tw + 2 * pad_x)
+    cv2.rectangle(canvas, (x0, y0), (x1, y1), color, -1)
+    cv2.putText(
+        canvas,
+        ascii_text,
+        (x0 + pad_x, y1 - pad_y - max(0, baseline // 2)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        (17, 17, 13),
+        2,
+        cv2.LINE_AA,
+    )
+
+
 def paint_overlays(image: np.ndarray, overlays: tuple[Overlay, ...]) -> np.ndarray:
-    """把叠层画进一张 BGR 图的副本（告警抓拍用）。OpenCV 画不了中文，标签只画其中的 ASCII 部分。"""
+    """把叠层画进一张 BGR 图的副本（告警抓拍与预测录像用）。OpenCV 画不了中文，标签只画其中的 ASCII 部分。"""
 
     canvas = image.copy()
     height, width = canvas.shape[:2]
-    thickness = max(2, round(min(width, height) / 300))
+    thickness = max(2, round(min(width, height) / 320))
+    font_scale = max(0.45, min(0.75, min(width, height) / 1100.0))
     for item in overlays:
         color = TONE_BGR[item.tone]
         if isinstance(item, Box):
             p0 = (round(item.x0 * width), round(item.y0 * height))
             p1 = (round(item.x1 * width), round(item.y1 * height))
-            cv2.rectangle(canvas, p0, p1, color, thickness, cv2.LINE_AA)
-            text_at = (p0[0], max(14, p0[1] - 6))
+            if item.dashed:
+                corners = [p0, (p1[0], p0[1]), p1, (p0[0], p1[1])]
+                for idx in range(4):
+                    _draw_dashed_line(canvas, corners[idx], corners[(idx + 1) % 4], color, thickness)
+            else:
+                cv2.rectangle(canvas, p0, p1, color, thickness, cv2.LINE_AA)
+            text_at = (p0[0], max(18, p0[1] - 2))
         elif isinstance(item, Polygon):
-            points = np.array([[round(x * width), round(y * height)] for x, y in item.points], np.int32)
-            cv2.polylines(canvas, [points], True, color, thickness, cv2.LINE_AA)
-            text_at = (int(points[:, 0].min()), max(14, int(points[:, 1].min()) - 6))
+            pts = [(round(x * width), round(y * height)) for x, y in item.points]
+            if item.dashed:
+                for idx in range(len(pts)):
+                    _draw_dashed_line(canvas, pts[idx], pts[(idx + 1) % len(pts)], color, thickness)
+            else:
+                points = np.array(pts, np.int32)
+                cv2.polylines(canvas, [points], True, color, thickness, cv2.LINE_AA)
+            text_at = (min(p[0] for p in pts), max(18, min(p[1] for p in pts) - 2))
         else:
             text_at = (round(item.x * width), round(item.y * height))
         text = item.text if isinstance(item, Label) else item.label
-        ascii_text = text.encode('ascii', 'ignore').decode().strip()
-        if ascii_text:
-            cv2.putText(canvas, ascii_text, text_at, cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+        _draw_label_badge(canvas, text_at, text, color, font_scale=font_scale)
+    return canvas
+
+
+def paint_predicted_frame(
+    image: np.ndarray,
+    overlays: tuple[Overlay, ...],
+    *,
+    stamp: str = '',
+    status_text: str = '',
+    indicators: tuple[tuple[str, str, str], ...] = (),
+) -> np.ndarray:
+    """生成用于「预测后视频」录像的标注帧：叠层 + 左上角时间戳/计数栏 + 可选槽口灯条。"""
+
+    canvas = paint_overlays(image, overlays)
+    height, width = canvas.shape[:2]
+    info_parts = [part for part in (stamp, status_text) if part]
+    banner = ' | '.join(info_parts).encode('ascii', 'ignore').decode().strip()
+    if banner:
+        scale = max(0.45, min(0.65, width / 1800.0))
+        (tw, th), _base = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+        box_w = min(width - 12, tw + 18)
+        box_h = th + 14
+        roi = canvas[6 : 6 + box_h, 6 : 6 + box_w]
+        if roi.size:
+            dark = np.full_like(roi, (20, 23, 28))
+            cv2.addWeighted(dark, 0.72, roi, 0.28, 0.0, roi)
+        cv2.putText(
+            canvas,
+            banner,
+            (14, 6 + th + 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            (220, 224, 230),
+            1,
+            cv2.LINE_AA,
+        )
+    if indicators and height >= 120 and width >= 200:
+        count = len(indicators)
+        bar_h = max(18, min(28, round(height * 0.04)))
+        margin = 8
+        gap = 4
+        cell_w = max(16, min(42, (width - 2 * margin - gap * (count - 1)) // max(1, count)))
+        y0 = height - bar_h - margin
+        x = margin
+        for label, tone, value in indicators:
+            color = TONE_BGR.get(tone, TONE_BGR['neutral'])
+            x1 = min(width - margin, x + cell_w)
+            if x1 <= x:
+                break
+            if tone in ('ok', 'ng', 'warn'):
+                cv2.rectangle(canvas, (x, y0), (x1, y0 + bar_h), color, -1)
+                fg = (17, 17, 13)
+            else:
+                cv2.rectangle(canvas, (x, y0), (x1, y0 + bar_h), (28, 32, 38), -1)
+                cv2.rectangle(canvas, (x, y0), (x1, y0 + bar_h), color, 1)
+                fg = (190, 195, 200)
+            txt = f'{label}' if not value else f'{label}:{value}'
+            ascii_txt = txt.encode('ascii', 'ignore').decode().strip()
+            if len(ascii_txt) > 5:
+                ascii_txt = label.encode('ascii', 'ignore').decode().strip()
+            if ascii_txt:
+                cv2.putText(
+                    canvas,
+                    ascii_txt,
+                    (x + 4, y0 + bar_h - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    fg,
+                    1,
+                    cv2.LINE_AA,
+                )
+            x = x1 + gap
     return canvas
 
 
@@ -172,6 +307,7 @@ __all__ = [
     'TONE_BGR',
     'fit_rect',
     'paint_overlays',
+    'paint_predicted_frame',
     'point_in_polygon',
     'polygon_center',
     'rect_polygon',

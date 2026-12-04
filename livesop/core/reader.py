@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .latest import LatestSlot
 from .meters import FpsMeter
-from .sources import FramePacket, FrameSource, SourceError, SourceLost, mask_url, parse_source
+from .sources import FramePacket, FrameSource, RtspOptions, SourceError, SourceLost, mask_url, parse_source
 
 logger = logging.getLogger('livesop.reader')
 
@@ -73,6 +73,8 @@ class StreamReader:
         reconnect_max_s: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
         on_state: Callable[[StreamStatus], None] | None = None,
+        on_frame: Callable[[FramePacket], None] | None = None,
+        rtsp_options: RtspOptions | None = None,
         source_factory: SourceFactory = parse_source,
         close_timeout_s: float = 2.0,
     ) -> None:
@@ -84,6 +86,8 @@ class StreamReader:
         self.reconnect_max_s = reconnect_max_s
         self._clock = clock
         self._on_state = on_state
+        self._on_frame = on_frame
+        self._rtsp_options = rtsp_options or RtspOptions()
         self._factory = source_factory
         self._close_timeout_s = close_timeout_s
         self._lock = threading.Lock()
@@ -94,6 +98,7 @@ class StreamReader:
         self._pending_spec: str | None = None
         self._loss_until = 0.0
         self._loss_requested = False
+        self._reconnect_requested = False
         self._generation = 0
         self._threads: list[threading.Thread] = []
         self._watchdog: threading.Thread | None = None
@@ -130,12 +135,49 @@ class StreamReader:
         return stopped
 
     def switch_source(self, spec: str) -> None:
-        """换一个视频源：断开当前的，马上连新的。"""
+        """换一个视频源：断开当前的，马上连新的。当前若卡在连接中，直接另起线程不等旧连接超时。"""
 
+        need_spawn = False
         with self._lock:
             self._pending_spec = spec
             self._loss_until = 0.0
+            self._reconnect_requested = False
+            if self._state == StreamState.CONNECTING and not self._stop.is_set():
+                need_spawn = True
         self._wake.set()
+        if need_spawn:
+            self._spawn()
+
+    def reconnect_now(self) -> None:
+        """立即重连当前源（跳过退避等待；卡在连接中时直接放弃旧连接另起线程）。"""
+
+        need_spawn = False
+        with self._lock:
+            self._loss_until = 0.0
+            if self._state == StreamState.CONNECTED:
+                self._reconnect_requested = True
+            elif self._state == StreamState.CONNECTING and not self._stop.is_set():
+                need_spawn = True
+        self._wake.set()
+        if need_spawn:
+            self._spawn()
+
+    def rtsp_options(self) -> RtspOptions:
+        with self._lock:
+            return self._rtsp_options
+
+    def update_rtsp_options(self, options: RtspOptions, *, reconnect: bool = True) -> None:
+        """热更新 RTSP 拉流参数；当前正在用 RTSP 源时可立即按新参数重连。"""
+
+        should_reconnect = False
+        with self._lock:
+            changed = options != self._rtsp_options
+            self._rtsp_options = options
+            active_spec = (self._pending_spec or self._spec).lower()
+            if changed and reconnect and active_spec.startswith(('rtsp://', 'rtsps://', 'http://', 'https://')):
+                should_reconnect = True
+        if should_reconnect and not self._stop.is_set():
+            self.reconnect_now()
 
     def simulate_loss(self, down_s: float = 2.0) -> None:
         """调试用：断开当前源，``down_s`` 秒后再走正常的重连。"""
@@ -177,23 +219,39 @@ class StreamReader:
 
     def _watch(self) -> None:
         while not self._stop.wait(0.5):
+            now = self._clock()
+            reason = ''
             with self._lock:
-                stuck = (
+                connect_limit = max(15.0, 2 * self.stall_s, (self._rtsp_options.open_timeout_ms / 1000.0) * 2.5)
+                if (
                     self._state == StreamState.CONNECTED
                     and self._last_frame_at is not None
-                    and self._clock() - self._last_frame_at > 2 * self.stall_s
-                )
-            if stuck:
-                logger.warning(
-                    '通道 %s：%.0f 秒没有新帧且读帧不返回，放弃这个读帧线程并重连', self.name, 2 * self.stall_s
-                )
+                    and now - self._last_frame_at > 2 * self.stall_s
+                ):
+                    reason = '画面停住，重新连接'
+                    logger.warning(
+                        '通道 %s：%.0f 秒没有新帧且读帧不返回，放弃这个读帧线程并重连', self.name, 2 * self.stall_s
+                    )
+                elif self._state == StreamState.CONNECTING and now - self._since > connect_limit:
+                    reason = '连接超时无响应，重新连接'
+                    logger.warning('通道 %s：连接超过 %.0f 秒无响应，放弃旧线程并重连', self.name, connect_limit)
+            if reason:
                 with self._lock:
                     self._reconnects += 1
-                self._set_state(StreamState.RECONNECTING, '画面停住，重新连接')
+                self._set_state(StreamState.RECONNECTING, reason)
                 self._spawn()
 
-    def _set_state(self, state: StreamState, detail: str, label: str | None = None) -> None:
+    def _set_state(
+        self,
+        state: StreamState,
+        detail: str,
+        label: str | None = None,
+        *,
+        generation: int | None = None,
+    ) -> None:
         with self._lock:
+            if generation is not None and not self._current(generation):
+                return
             changed = state != self._state or detail != self._detail or (label is not None and label != self._label)
             if state != self._state:
                 self._since = self._clock()
@@ -224,6 +282,11 @@ class StreamReader:
         if closer.is_alive():
             logger.warning('通道 %s：关闭 %s 超过 %.0f 秒，不再等它', self.name, source.label, self._close_timeout_s)
 
+    def _make_source(self, spec: str) -> FrameSource:
+        if self._factory is parse_source:
+            return parse_source(spec, base_dir=self._base_dir, rtsp_options=self.rtsp_options())
+        return self._factory(spec, base_dir=self._base_dir)
+
     def _run(self, generation: int) -> None:
         backoff = self.reconnect_initial_s
         while self._current(generation):
@@ -234,80 +297,103 @@ class StreamReader:
                 spec = self._spec
                 wait_loss = self._loss_until - self._clock()
             if wait_loss > 0:
-                self._set_state(StreamState.RECONNECTING, f'模拟断流，{wait_loss:.0f} 秒后重连')
+                self._set_state(StreamState.RECONNECTING, f'模拟断流，{wait_loss:.0f} 秒后重连', generation=generation)
                 if self._sleep(wait_loss, generation):
                     break
                 continue
             try:
-                source = self._factory(spec, base_dir=self._base_dir)
+                source = self._make_source(spec)
             except SourceError as error:
-                self._set_state(StreamState.RECONNECTING, f'{error}；{backoff:.0f} 秒后重试')
+                self._set_state(StreamState.RECONNECTING, f'{error}；{backoff:.0f} 秒后重试', generation=generation)
                 if self._sleep(backoff, generation):
                     break
                 backoff = min(backoff * 2, self.reconnect_max_s)
                 continue
-            self._set_state(StreamState.CONNECTING, f'正在连接 {source.label}', source.label)
+            self._set_state(StreamState.CONNECTING, f'正在连接 {source.label}', source.label, generation=generation)
             try:
                 source.open()
             except Exception as error:  # noqa: BLE001 —— 驱动的各种异常都按“连不上”处理
                 self._close(source)
+                if not self._current(generation):
+                    break
                 reason = str(error) if isinstance(error, SourceError) else f'打开 {source.label} 出错：{error}'
                 logger.warning('通道 %s：%s', self.name, reason)
-                self._set_state(StreamState.RECONNECTING, f'{reason}；{backoff:.0f} 秒后重试')
+                self._set_state(StreamState.RECONNECTING, f'{reason}；{backoff:.0f} 秒后重试', generation=generation)
                 if self._sleep(backoff, generation):
                     break
                 backoff = min(backoff * 2, self.reconnect_max_s)
                 continue
+            if not self._current(generation):
+                self._close(source)
+                break
             logger.info('通道 %s：已连接 %s', self.name, source.label)
-            self._set_state(StreamState.CONNECTED, '', source.label)
-            backoff = self.reconnect_initial_s
-            reason = self._pump(source, generation)
+            self._set_state(StreamState.CONNECTED, '', source.label, generation=generation)
+            connected_at = self._clock()
+            reason, read_frames = self._pump(source, generation)
             self._close(source)
             if not self._current(generation):
                 break
-            if reason is None:  # 切换了视频源：马上连新的
+            if reason is None:  # 切换了视频源或主动重连：马上连新的
+                backoff = self.reconnect_initial_s
                 continue
+            # 只有稳定出帧过的连接才重置退避，避免“连上就秒断”形成 1 秒重连风暴
+            stable = read_frames >= 5 or (self._clock() - connected_at >= min(self.stall_s, 3.0))
+            if stable:
+                backoff = self.reconnect_initial_s
             with self._lock:
                 self._reconnects += 1
             logger.warning('通道 %s：%s，%.0f 秒后重连', self.name, reason, backoff)
-            self._set_state(StreamState.RECONNECTING, f'{reason}；{backoff:.0f} 秒后重连')
+            self._set_state(StreamState.RECONNECTING, f'{reason}；{backoff:.0f} 秒后重连', generation=generation)
             if self._sleep(backoff, generation):
                 break
+            if not stable:
+                backoff = min(backoff * 2, self.reconnect_max_s)
 
-    def _pump(self, source: FrameSource, generation: int) -> str | None:
-        """读帧直到出问题；返回断开的原因，切换视频源时返回 ``None``。"""
+    def _pump(self, source: FrameSource, generation: int) -> tuple[str | None, int]:
+        """读帧直到出问题；返回 ``(断开原因, 本次连接读到的帧数)``，切源/主动重连时原因为 ``None``。"""
 
         interval = 1.0 / source.nominal_fps if source.nominal_fps else 0.0
         next_due = self._clock()
         last_frame = self._clock()
+        read_frames = 0
         while self._current(generation):
             with self._lock:
                 if self._pending_spec is not None:
-                    return None
+                    return None, read_frames
+                if self._reconnect_requested:
+                    self._reconnect_requested = False
+                    return None, read_frames
                 if self._loss_requested:
                     self._loss_requested = False
-                    return '模拟断流'
+                    return '模拟断流', read_frames
             try:
                 image = source.read()
             except SourceLost as error:
-                return str(error)
+                return str(error), read_frames
             except Exception as error:  # noqa: BLE001
-                return f'读帧出错：{error}'
+                return f'读帧出错：{error}', read_frames
             now = self._clock()
             if not self._current(generation):
-                return None
+                return None, read_frames
             if image is None:
                 if now - last_frame > self.stall_s:
-                    return f'{self.stall_s:g} 秒没有新帧'
+                    return f'{self.stall_s:g} 秒没有新帧', read_frames
                 self._stop.wait(0.005)
                 continue
             last_frame = now
+            read_frames += 1
             with self._lock:
                 self._frames += 1
                 seq = self._frames
                 self._last_frame_at = now
             self._meter.tick(now)
-            self.slot.put(FramePacket(seq, image, now, datetime.now().astimezone(), source.label))
+            packet = FramePacket(seq, image, now, datetime.now().astimezone(), source.label)
+            self.slot.put(packet)
+            if self._on_frame is not None:
+                try:
+                    self._on_frame(packet)
+                except Exception:  # noqa: BLE001 —— 录像等旁路回调出错不能影响读帧
+                    logger.exception('通道 %s：帧回调出错', self.name)
             if interval:
                 next_due += interval
                 delay = next_due - self._clock()
@@ -315,7 +401,7 @@ class StreamReader:
                     self._stop.wait(delay)
                 elif delay < -5 * interval:  # 落后太多（机器卡顿）：重新对齐，不追帧
                     next_due = self._clock()
-        return None
+        return None, read_frames
 
 
 __all__ = ['STATE_TEXT', 'StreamReader', 'StreamState', 'StreamStatus']

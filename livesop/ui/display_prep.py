@@ -78,7 +78,11 @@ class DisplayPrep:
         source_h, source_w = image.shape[:2]
         scale = min(width / source_w, height / source_h, 1.0)
         size = (max(1, round(source_w * scale)), max(1, round(source_h * scale)))
-        small = cv2.resize(image, size, interpolation=cv2.INTER_AREA) if scale < 1.0 else image
+        if scale < 1.0:
+            interp = cv2.INTER_AREA if scale < 0.5 else cv2.INTER_LINEAR
+            small = cv2.resize(image, size, interpolation=interp)
+        else:
+            small = image
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         qimage = QImage(rgb.data, rgb.shape[1], rgb.shape[0], 3 * rgb.shape[1], QImage.Format.Format_RGB888).copy()
         self.images[name].put(DisplayImage(packet.seq, qimage, (source_w, source_h)))

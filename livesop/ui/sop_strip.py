@@ -148,6 +148,7 @@ class TimeBar(QWidget):
 class SopStrip(QFrame):
     reset_clicked = Signal()
     release_clicked = Signal()
+    reconnect_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -210,12 +211,17 @@ class SopStrip(QFrame):
         self.release_button.setToolTip('这一步记为人工放行，继续下一步')
         self.reset_button = QPushButton('复位')
         self.reset_button.setToolTip('放弃这个节拍，从第一步重来（不计入 PASS / NG）')
+        self.reconnect_button = QPushButton('立即重连')
+        self.reconnect_button.setToolTip('立即尝试重新连接当前视频源，无需等待退避倒计时')
         self.release_button.clicked.connect(self.release_clicked)
         self.reset_button.clicked.connect(self.reset_clicked)
+        self.reconnect_button.clicked.connect(self.reconnect_clicked)
         banner.addWidget(self.banner_title)
         banner.addWidget(self.banner_note, 1)
+        banner.addWidget(self.reconnect_button)
         banner.addWidget(self.release_button)
         banner.addWidget(self.reset_button)
+        self.reconnect_button.hide()
         row.addWidget(self.banner, 1)
         self.banner.hide()
 
@@ -291,6 +297,7 @@ class SopStrip(QFrame):
                 + (f' · 计时暂停 {sop["cycle_elapsed"]:.1f} s' if sop['paused'] else ''),
                 'ng',
                 buttons=False,
+                reconnect=True,
             )
         elif calibrating:
             self._show_normal(channel)
@@ -299,7 +306,7 @@ class SopStrip(QFrame):
         else:
             self._show_normal(channel)
 
-    def _show_banner(self, title: str, note: str, tone: str, *, buttons: bool) -> None:
+    def _show_banner(self, title: str, note: str, tone: str, *, buttons: bool, reconnect: bool = False) -> None:
         self.mode = 'banner'
         self.normal.hide()
         self.banner.show()
@@ -308,6 +315,7 @@ class SopStrip(QFrame):
         if self._banner_style != tone:
             self._banner_style = tone
             self._banner_tone(tone)
+        self.reconnect_button.setVisible(reconnect)
         self.release_button.setVisible(buttons)
         self.reset_button.setVisible(buttons)
 

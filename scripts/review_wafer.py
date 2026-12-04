@@ -101,18 +101,19 @@ def export_queue() -> int:
                 moment = index / fps
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-                for slot, (center_x, top) in enumerate(LAYOUT.anchors):
+                for slot, (center_x, center_y) in enumerate(LAYOUT.anchors):
                     if _busy(seen, tag, slot, moment):
                         continue
-                    bottom = gray[top + 16 : top + 30, center_x - 5 : center_x + 6]
-                    below = hsv[top + 40 : top + 82, center_x - 36 : center_x + 37]
+                    top = int(round(center_y - LAYOUT.box_h / 2.0))
+                    bottom = gray[top + 20 : top + 34, center_x - 5 : center_x + 6]
+                    below = hsv[top + 44 : top + 86, center_x - 36 : center_x + 37]
                     if bottom.size == 0 or below.size == 0:
                         continue
                     bright = float(bottom.mean())
                     rod = float(((below[:, :, 1] < 40) & (below[:, :, 2] >= 200)).mean())
-                    crop = frame[max(0, top - 16) : top + 78, max(0, center_x - 40) : center_x + 40].copy()
+                    crop = frame[max(0, center_y - 42) : center_y + 52, max(0, center_x - 40) : center_x + 40].copy()
                     kind = '棒' if rod >= 0.12 else '亮' if bright >= 90 else '暗'
-                    pools.setdefault((slot, kind), []).append((moment, bright, crop, tag, center_x, top))
+                    pools.setdefault((slot, kind), []).append((moment, bright, crop, tag, center_x, center_y))
             index += 1
         capture.release()
 
@@ -150,11 +151,12 @@ def _paint(
     scale = 4
     view = cv2.resize(crop, (crop.shape[1] * scale, crop.shape[0] * scale), interpolation=cv2.INTER_NEAREST)
     origin_x = max(0, center_x - 40)
-    origin_y = max(0, top - 16)
-    left = int((center_x - layout.half_w - origin_x) * scale)
-    right = int((center_x + layout.half_w - origin_x) * scale)
-    box_top = int((top - layout.above - origin_y) * scale)
-    box_bottom = int((top + layout.below - origin_y) * scale)
+    origin_y = max(0, top - 42)
+    rect_l, rect_t, rect_r, rect_b = layout.box_rect(center_x, top)
+    left = int((rect_l - origin_x) * scale)
+    right = int((rect_r - origin_x) * scale)
+    box_top = int((rect_t - origin_y) * scale)
+    box_bottom = int((rect_b - origin_y) * scale)
     cv2.rectangle(view, (left, box_top), (right, box_bottom), (0, 0, 255), 2)
     rgb = cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
     image = Image.fromarray(rgb)

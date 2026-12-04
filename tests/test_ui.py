@@ -96,7 +96,7 @@ def test_wafer_calibration_drawer_edits_freezes_and_saves(app, tmp_path):
         '  kind: wafer\n'
         '  params:\n'
         '    frame: [1280, 720]\n'
-        '    box: [18, 4, 48]\n'
+        '    box: [36, 52]\n'
         '    anchors:\n'
         '      - [300, 490]\n'
         '      - [390, 490]\n'
@@ -138,15 +138,16 @@ def test_wafer_calibration_drawer_edits_freezes_and_saves(app, tmp_path):
         assert host.is_frozen('main')
         assert window.calibration_panel.freeze_button.text() == '恢复实时'
 
-        # 通过微调框改 1 号槽 + 键盘右移 5px（Shift+Right）+ 改框尺寸
+        # 通过微调框改 1 号槽 + 键盘右移 5px（Shift+Right）+ 改 ROI 宽高
         window.calibration_panel.anchor_spins[0][0].setValue(310)
         assert host.slot_layout('main').anchors[0] == (310, 490)
         window.canvas.keyPressEvent(
             QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
         )
         assert host.slot_layout('main').anchors[0] == (315, 490)
-        window.calibration_panel.half_w_spin.setValue(22)
-        assert host.slot_layout('main').half_w == 22
+        window.calibration_panel.width_spin.setValue(44)
+        window.calibration_panel.height_spin.setValue(60)
+        assert (host.slot_layout('main').box_w, host.slot_layout('main').box_h) == (44, 60)
 
         # 整体平移 + 首尾等分
         window.calibration_panel.move_all_button.click()
@@ -158,7 +159,7 @@ def test_wafer_calibration_drawer_edits_freezes_and_saves(app, tmp_path):
         window.calibration_panel.save_button.click()
         saved = load_layout(cfg)
         assert saved.anchors[0] == (315, 489)
-        assert saved.half_w == 22
+        assert (saved.box_w, saved.box_h) == (44, 60)
         assert window.calibration_panel.status_chip.text() == '已保存'
 
         # 再改一点然后点恢复原值

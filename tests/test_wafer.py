@@ -10,7 +10,17 @@ from livesop.core.overlay import Box
 from livesop.core.sop import StepSpec, StepState
 from livesop.core.sources import FramePacket
 from livesop.core.wafer import WaferEngine
-from livesop.core.wafer_slots import SlotLayout, default_layout, load_layout, save_layout_override
+from livesop.core.wafer_slots import (
+    INPUT_H,
+    INPUT_W,
+    SlotLayout,
+    crop_slot_contexts,
+    default_layout,
+    load_layout,
+    parse_roi_sizes,
+    sample_roi_from_context,
+    save_layout_override,
+)
 from tests.conftest import FakeClock
 
 STEPS = (StepSpec('eject', '出片', 10), StepSpec('pick', '取片', 60))
@@ -188,14 +198,26 @@ def test_create_engine_wafer():
 
 
 def test_anchors_in_params_move_the_boxes():
+    # 新格式：box: [宽, 高]（以锚点为中心）
     engine = WaferEngine()
-    params = {'anchors': [[100, 200]] * 8, 'frame': [1280, 720], 'box': [18, 4, 48]}
+    params = {'anchors': [[100, 200]] * 8, 'frame': [1280, 720], 'box': [36, 52]}
     engine.start(EngineContext('main', STEPS, None, params, FakeClock()))
     x0, y0, x1, y1 = engine.slots[0]
-    assert x0 == (100 - 18) / 1280
-    assert y0 == (200 - 4) / 720
-    assert x1 == (100 + 18) / 1280
-    assert y1 == (200 + 48) / 720
+    assert x0 == pytest.approx((100 - 18) / 1280)
+    assert y0 == pytest.approx((200 - 26) / 720)
+    assert x1 == pytest.approx((100 + 18) / 1280)
+    assert y1 == pytest.approx((200 + 26) / 720)
+
+    # 兼容旧格式：box: [半宽, 上延, 下延]（槽顶锚点自动换算为等价中心锚点与宽高）
+    legacy = WaferEngine()
+    legacy_params = {'anchors': [[100, 200]] * 8, 'frame': [1280, 720], 'box': [18, 4, 48]}
+    legacy.start(EngineContext('main', STEPS, None, legacy_params, FakeClock()))
+    lx0, ly0, lx1, ly1 = legacy.slots[0]
+    assert lx0 == pytest.approx((100 - 18) / 1280)
+    assert ly0 == pytest.approx((200 - 4) / 720)
+    assert lx1 == pytest.approx((100 + 18) / 1280)
+    assert ly1 == pytest.approx((200 + 48) / 720)
+    assert (legacy.layout().box_w, legacy.layout().box_h) == (36, 52)
 
 
 def test_slot_layout_edits_and_interpolation():
@@ -215,8 +237,30 @@ def test_slot_layout_edits_and_interpolation():
     assert interp.anchors[1] == (200, 410)
     assert interp.anchors[4] == (500, 440)
 
-    resized = layout.with_box(24, 6, 60)
-    assert (resized.half_w, resized.above, resized.below) == (24, 6, 60)
+    resized = layout.with_size(48, 66)
+    assert (resized.box_w, resized.box_h) == (48, 66)
+
+
+def test_multi_roi_context_cropping_and_size_parsing():
+    assert parse_roi_sizes('28x40, 36×52, 48x68') == ((28, 40), (36, 52), (48, 68))
+    with pytest.raises(ValueError):
+        parse_roi_sizes('36')
+
+    image = np.zeros((360, 640, 3), np.uint8)
+    # 在第一个槽口中心画一块亮色，检验不同宽/高倍率裁剪都能切出有效网络输入尺寸
+    layout = default_layout()
+    cx, cy = layout.anchors[0]
+    px, py = round(cx * 640 / layout.frame_w), round(cy * 360 / layout.frame_h)
+    image[py - 10 : py + 10, px - 6 : px + 6] = 220
+    contexts = crop_slot_contexts(image, layout, context_scale=2.2)
+    assert contexts.shape == (8, 128, 96, 3)
+
+    for sw, sh in ((0.7, 0.7), (1.0, 1.0), (1.4, 1.4), (1.3, 0.8)):
+        crop = sample_roi_from_context(
+            contexts[0], context_scale=2.2, scale_w=sw, scale_h=sh, shift_x=0.05, shift_y=-0.05
+        )
+        assert crop.shape == (INPUT_H, INPUT_W, 3) and crop.dtype == np.uint8
+        assert crop.max() > 150
 
 
 def test_save_layout_override_preserves_other_local_keys_and_reloads(tmp_path):
@@ -230,16 +274,16 @@ def test_save_layout_override_preserves_other_local_keys_and_reloads(tmp_path):
         '  params:\n'
         '    fill_window_s: 1.5\n'
         '    frame: [1280, 720]\n'
-        '    box: [18, 4, 48]\n'
+        '    box: [36, 52]\n'
         '    anchors:\n'
-        '      - [300, 490]\n'
-        '      - [390, 490]\n'
-        '      - [480, 490]\n'
-        '      - [570, 490]\n'
-        '      - [660, 490]\n'
-        '      - [750, 490]\n'
-        '      - [840, 490]\n'
-        '      - [930, 490]\n'
+        '      - [300, 512]\n'
+        '      - [390, 512]\n'
+        '      - [480, 512]\n'
+        '      - [570, 512]\n'
+        '      - [660, 512]\n'
+        '      - [750, 512]\n'
+        '      - [840, 512]\n'
+        '      - [930, 512]\n'
         'sop:\n'
         '  steps:\n'
         '    - {name: eject, label: 出片, timeout_s: 10}\n'
@@ -256,11 +300,12 @@ def test_save_layout_override_preserves_other_local_keys_and_reloads(tmp_path):
         '    fill_window_s: 2.0\n',
         encoding='utf-8',
     )
-    updated = default_layout().shift(12, -8).with_box(22, 5, 52)
+    updated = default_layout().shift(12, -8).with_size(44, 60)
     saved_path = save_layout_override(cfg, updated)
     assert saved_path == local
     text = local.read_text(encoding='utf-8')
     assert '# 槽1' in text and '# 槽8' in text
+    assert 'box: [44, 60]' in text
     assert 'rtsp://user:pass@192.168.1.64:554/stream' in text
 
     reloaded = load_config(cfg)
@@ -283,7 +328,7 @@ def test_wafer_calibration_hot_updates_without_triggering_sop_or_alarms():
     assert result.indicators[0].tone == 'ok' and result.indicators[1].tone == 'neutral'
     first_box = result.overlays[0]
     assert isinstance(first_box, Box)
-    assert first_box.x0 == pytest.approx((120 - new_layout.half_w) / new_layout.frame_w)
+    assert first_box.x0 == pytest.approx((120 - new_layout.box_w / 2.0) / new_layout.frame_w)
 
     # 长时间停留也不会产生超时告警
     result = rig.show({0}, frames=50)

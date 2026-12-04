@@ -217,7 +217,7 @@ class VideoCanvas(QWidget):
                 painter.setBrush(tone_color(live_tone, 18) if live_tone == 'ok' else Qt.BrushStyle.NoBrush)
             painter.drawRect(box)
 
-            # 槽顶中心锚点十字准星
+            # 槽口中心锚点十字准星
             ax = x + (cx / layout.frame_w) * w
             ay = y + (top / layout.frame_h) * h
             arm = 7.0 if active else 5.0
@@ -279,16 +279,13 @@ class VideoCanvas(QWidget):
         pad = 8.0
         best_index: int | None = None
         best_dist = float('inf')
-        for index, (cx, top) in enumerate(layout.anchors):
-            in_box = (
-                cx - layout.half_w - pad <= fx <= cx + layout.half_w + pad
-                and top - layout.above - pad <= fy <= top + layout.below + pad
-            )
-            near_anchor = (fx - cx) ** 2 + (fy - top) ** 2 <= 14.0**2
+        for index, (cx, cy) in enumerate(layout.anchors):
+            left, top, right, bottom = layout.box_rect(cx, cy)
+            in_box = left - pad <= fx <= right + pad and top - pad <= fy <= bottom + pad
+            near_anchor = (fx - cx) ** 2 + (fy - cy) ** 2 <= 14.0**2
             if not (in_box or near_anchor):
                 continue
-            mid_y = top + (layout.below - layout.above) * 0.5
-            dist = (fx - cx) ** 2 + (fy - mid_y) ** 2
+            dist = (fx - cx) ** 2 + (fy - cy) ** 2
             if dist < best_dist:
                 best_dist = dist
                 best_index = index

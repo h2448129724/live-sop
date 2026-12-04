@@ -81,7 +81,7 @@ class CalibrationPanel(QWidget):
         content_layout.setSpacing(10)
 
         # 8 个槽口坐标表
-        anchors_header = muted('锚点坐标（槽顶中心 X, Y）— 点选槽号或直接拖动画面')
+        anchors_header = muted('锚点坐标（槽口中心 X, Y）— 点选槽号或直接拖动画面')
         anchors_header.setWordWrap(True)
         content_layout.addWidget(anchors_header)
 
@@ -117,21 +117,20 @@ class CalibrationPanel(QWidget):
             grid.addWidget(y_spin, index, 4)
         content_layout.addLayout(grid)
 
-        # 裁剪框尺寸 box: [half_w, above, below]
-        box_title = muted('裁剪框尺寸（左右半宽 / 槽顶往上 / 槽顶往下）')
+        # ROI 大小 box: [宽, 高]
+        box_title = muted('ROI 大小（宽 × 高）')
         content_layout.addWidget(box_title)
         box_row = QHBoxLayout()
-        box_row.setSpacing(6)
-        self.half_w_spin = QSpinBox()
-        self.half_w_spin.setRange(2, 400)
-        self.above_spin = QSpinBox()
-        self.above_spin.setRange(0, 400)
-        self.below_spin = QSpinBox()
-        self.below_spin.setRange(2, 400)
+        box_row.setSpacing(8)
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(4, 1280)
+        self.width_spin.setSuffix(' px')
+        self.height_spin = QSpinBox()
+        self.height_spin.setRange(4, 720)
+        self.height_spin.setSuffix(' px')
         for label_text, spin in (
-            ('半宽', self.half_w_spin),
-            ('上延', self.above_spin),
-            ('下延', self.below_spin),
+            ('宽', self.width_spin),
+            ('高', self.height_spin),
         ):
             spin.valueChanged.connect(self._on_box_spin)
             box_row.addWidget(muted(label_text))
@@ -187,15 +186,12 @@ class CalibrationPanel(QWidget):
                     x_spin.setValue(cx)
                 if y_spin.value() != top:
                     y_spin.setValue(top)
-            self.half_w_spin.setRange(2, max(2, layout.frame_w // 2))
-            self.above_spin.setRange(0, max(2, layout.frame_h // 2))
-            self.below_spin.setRange(2, max(2, layout.frame_h // 2))
-            if self.half_w_spin.value() != layout.half_w:
-                self.half_w_spin.setValue(layout.half_w)
-            if self.above_spin.value() != layout.above:
-                self.above_spin.setValue(layout.above)
-            if self.below_spin.value() != layout.below:
-                self.below_spin.setValue(layout.below)
+            self.width_spin.setRange(4, max(4, layout.frame_w))
+            self.height_spin.setRange(4, max(4, layout.frame_h))
+            if self.width_spin.value() != layout.box_w:
+                self.width_spin.setValue(layout.box_w)
+            if self.height_spin.value() != layout.box_h:
+                self.height_spin.setValue(layout.box_h)
         finally:
             self._syncing = False
         self.save_button.setEnabled(dirty)
@@ -250,11 +246,7 @@ class CalibrationPanel(QWidget):
     def _on_box_spin(self) -> None:
         if self._syncing or self._layout is None:
             return
-        updated = self._layout.with_box(
-            self.half_w_spin.value(),
-            self.above_spin.value(),
-            self.below_spin.value(),
-        )
+        updated = self._layout.with_size(self.width_spin.value(), self.height_spin.value())
         if updated != self._layout:
             self._layout = updated
             self.layout_changed.emit(updated)

@@ -1,11 +1,13 @@
-"""用你确认过的样张训练「槽口有没有圆片」，写出 ``models/wafer_slot.onnx``。
+"""用你确认过的样张训练「槽口有没有圆片」，写出 ``models/wafer_slot.onnx``（默认支持多 ROI 尺寸与多宽高比自适应）。
 
 在 onnx-gpu 环境里运行：
 
     python scripts/train_wafer_slot.py
+    python scripts/train_wafer_slot.py --roi-sizes 28x40,36x52,48x68
+    python scripts/train_wafer_slot.py --roi-scale 0.65:1.5
 
 ``data/wafer_review`` 里两个文件夹是标准：空、有片。
-文件名里的槽号、录像和时间会回到原视频切出干净的槽口图。
+文件名里的槽号、录像和时间会回到原视频切出干净的扩边槽口上下文图，训练时按多种 ROI 宽/高动态裁剪。
 每个确认点前后最多 8 秒、并且更靠近同一类的帧也算这一类。
 离开确认点 0.12 秒以后，还要和当前模型判成同一类才收下，避免把已经变了状态的画面标进去。
 三段录像都参加训练。同一槽、同一类至少有 3 张确认图时，留出约四分之一做验收。
@@ -13,6 +15,7 @@
 
 from __future__ import annotations
 
+import argparse
 import random
 import re
 import sys
@@ -28,7 +31,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from livesop.core.wafer_infer import CLASS_PRESENT, SlotPredictor  # noqa: E402
-from livesop.core.wafer_slots import INPUT_H, INPUT_W, crop_slots, load_layout  # noqa: E402
+from livesop.core.wafer_slots import (  # noqa: E402
+    INPUT_H,
+    INPUT_W,
+    SlotLayout,
+    crop_slot_contexts,
+    load_layout,
+    parse_roi_sizes,
+    sample_roi_from_context,
+)
 
 REVIEW = ROOT / 'data' / 'wafer_review'
 VIDEOS = ROOT / 'data' / 'videos'
@@ -40,6 +51,38 @@ RADIUS_S = 8.0
 NEAR_S = 0.5
 AGREE_ON = 0.65
 AGREE_OFF = 0.35
+DEFAULT_ROI_SCALE = (0.7, 1.45)
+
+
+def parse_scale_range(text: str) -> tuple[float, float]:
+    parts = text.split(':')
+    if len(parts) != 2:
+        raise ValueError(f'--roi-scale 格式应为 最小:最大（如 0.7:1.45），实际为 {text!r}')
+    low, high = float(parts[0]), float(parts[1])
+    if not (0.25 <= low <= high <= 3.0):
+        raise ValueError(f'--roi-scale 范围需在 0.25 到 3.0 之间且最小 ≤ 最大，实际为 {text!r}')
+    return low, high
+
+
+def resolve_roi_plan(
+    layout: SlotLayout,
+    *,
+    roi_sizes: str | None = None,
+    roi_scale: str | None = None,
+) -> tuple[list[tuple[float, float]], tuple[float, float], float]:
+    scale_range = parse_scale_range(roi_scale) if roi_scale else DEFAULT_ROI_SCALE
+    size_ratios: list[tuple[float, float]] = []
+    if roi_sizes:
+        for w, h in parse_roi_sizes(roi_sizes):
+            size_ratios.append((w / layout.box_w, h / layout.box_h))
+        max_w = max(r[0] for r in size_ratios) * 1.15
+        max_h = max(r[1] for r in size_ratios) * 1.15
+    else:
+        max_w = scale_range[1]
+        max_h = scale_range[1]
+    context_scale = max(2.0, max_w + 0.3, max_h + 0.3)
+    return size_ratios, scale_range, context_scale
+
 
 _NAME = re.compile(r'槽(\d+)_(48秒|68秒|89秒)_(\d+(?:\.\d+)?)秒\.jpg')
 
@@ -89,21 +132,22 @@ def validation_seeds(seeds: list[dict]) -> set[int]:
     return held
 
 
-def collect(seeds: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """按确认点把附近帧切成槽口图。返回图像、标签、是否验收、槽号。"""
+def collect(
+    seeds: list[dict], *, layout: SlotLayout, context_scale: float = 2.0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """按确认点把附近帧切成扩边上下文图。返回上下文图 ``uint8``、标签、是否验收、槽号。"""
 
     held = validation_seeds(seeds)
     for index, seed in enumerate(seeds):
         seed['val'] = index in held
-    images: list[np.ndarray] = []
+    contexts: list[np.ndarray] = []
     labels: list[int] = []
     val_flags: list[bool] = []
     slots: list[int] = []
     grouped: dict[tuple[str, int], list[dict]] = {}
     for seed in seeds:
         grouped.setdefault((seed['tag'], seed['slot']), []).append(seed)
-    predictor = SlotPredictor(slots=load_layout().normalized())
-    slot_boxes = predictor.slots
+    predictor = SlotPredictor(slots=layout.normalized())
 
     for tag in ('48秒', '68秒', '89秒'):
         capture = cv2.VideoCapture(str(video_of(tag)))
@@ -116,7 +160,7 @@ def collect(seeds: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
                 break
             if index % 2 == 0:
                 moment = index / fps
-                crops = crop_slots(frame, slot_boxes)
+                frame_contexts = crop_slot_contexts(frame, layout, context_scale=context_scale)
                 probs = predictor(frame)
                 for slot in range(8):
                     group = grouped.get((tag, slot))
@@ -133,8 +177,7 @@ def collect(seeds: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
                     present_p = float(probs[slot, CLASS_PRESENT])
                     if distance > 0.12 and not _agrees(seed['label'], present_p):
                         continue
-                    rgb = crops[slot][..., ::-1].astype(np.float32) / 255.0
-                    images.append(np.transpose(rgb, (2, 0, 1)))
+                    contexts.append(frame_contexts[slot])
                     labels.append(seed['label'])
                     val_flags.append(bool(seed['val']))
                     slots.append(slot)
@@ -144,7 +187,7 @@ def collect(seeds: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
         print(f'{tag} 补了 {added} 张')
 
     return (
-        np.stack(images).astype(np.float32),
+        np.stack(contexts).astype(np.uint8),
         np.array(labels, np.int64),
         np.array(val_flags),
         np.array(slots, np.int64),
@@ -180,28 +223,70 @@ def balance(images: np.ndarray, labels: np.ndarray, slots: np.ndarray, target: i
     return images[picked_index], labels[picked_index]
 
 
+def _bgr_to_tensor(crop: np.ndarray) -> np.ndarray:
+    rgb = crop[..., ::-1].astype(np.float32) / 255.0
+    return np.transpose(rgb, (2, 0, 1))
+
+
 class Crops(Dataset):
-    def __init__(self, images: np.ndarray, labels: np.ndarray, augment: bool) -> None:
-        self.images = images
+    """基于扩边上下文图的多 ROI 尺寸数据集：训练时动态采样真实不同宽/高/长宽比与微小平移。"""
+
+    def __init__(
+        self,
+        contexts: np.ndarray,
+        labels: np.ndarray,
+        augment: bool,
+        *,
+        context_scale: float = 2.0,
+        size_ratios: list[tuple[float, float]] | None = None,
+        scale_range: tuple[float, float] = DEFAULT_ROI_SCALE,
+        eval_ratio: tuple[float, float] = (1.0, 1.0),
+    ) -> None:
+        self.contexts = contexts
         self.labels = labels
         self.augment = augment
+        self.context_scale = context_scale
+        self.size_ratios = list(size_ratios or [])
+        self.scale_range = scale_range
+        self.eval_ratio = eval_ratio
 
     def __len__(self) -> int:
         return len(self.labels)
 
     def __getitem__(self, index: int):
-        image = self.images[index].copy()
+        context = self.contexts[index]
         if self.augment:
+            if self.size_ratios:
+                base_w, base_h = random.choice(self.size_ratios)
+                scale_w = base_w * random.uniform(0.9, 1.1)
+                scale_h = base_h * random.uniform(0.9, 1.1)
+            elif random.random() < 0.2:
+                scale_w, scale_h = 1.0, 1.0
+            else:
+                low, high = self.scale_range
+                scale_w = random.uniform(low, high)
+                scale_h = random.uniform(low, high)
+            crop = sample_roi_from_context(
+                context,
+                context_scale=self.context_scale,
+                scale_w=scale_w,
+                scale_h=scale_h,
+                shift_x=random.uniform(-0.10, 0.10),
+                shift_y=random.uniform(-0.10, 0.10),
+            )
+            image = _bgr_to_tensor(crop)
             image = image * random.uniform(0.75, 1.25) + random.uniform(-0.08, 0.08)
             if random.random() < 0.5:
                 image = image + np.random.normal(0, 0.02, image.shape).astype(np.float32)
-            shift_x = random.randint(-3, 3)
-            shift_y = random.randint(-2, 2)
-            if shift_x:
-                image = np.roll(image, shift_x, axis=2)
-            if shift_y:
-                image = np.roll(image, shift_y, axis=1)
             image = np.clip(image, 0, 1)
+        else:
+            crop = sample_roi_from_context(
+                context,
+                context_scale=self.context_scale,
+                scale_w=self.eval_ratio[0],
+                scale_h=self.eval_ratio[1],
+            )
+            image = _bgr_to_tensor(crop)
         return torch.from_numpy(np.ascontiguousarray(image)), int(self.labels[index])
 
 
@@ -257,22 +342,73 @@ def recalls(guessed: np.ndarray, truth: np.ndarray) -> list[float]:
     return scores
 
 
+def _eval_at_ratio(
+    model: nn.Module,
+    val_contexts: np.ndarray,
+    val_labels: np.ndarray,
+    *,
+    context_scale: float,
+    ratio: tuple[float, float],
+    device: torch.device,
+) -> list[float]:
+    batch = np.stack(
+        [
+            _bgr_to_tensor(
+                sample_roi_from_context(ctx, context_scale=context_scale, scale_w=ratio[0], scale_h=ratio[1])
+            )
+            for ctx in val_contexts
+        ]
+    ).astype(np.float32)
+    with torch.no_grad():
+        guessed = model(torch.from_numpy(batch).to(device)).argmax(1).cpu().numpy()
+    return recalls(guessed, val_labels)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description='用确认过的样张训练多 ROI 尺寸自适应的槽口模型')
+    parser.add_argument(
+        '--roi-sizes',
+        type=str,
+        default=None,
+        help='显式指定多组 ROI 宽x高（逗号分隔，如 28x40,36x52,48x68）',
+    )
+    parser.add_argument(
+        '--roi-scale',
+        type=str,
+        default=None,
+        help='宽/高独立随机缩放倍率范围（默认 0.7:1.45），未传 --roi-sizes 时生效',
+    )
+    args = parser.parse_args()
+
     random.seed(0)
     np.random.seed(0)
     torch.manual_seed(0)
+    layout = load_layout()
+    size_ratios, scale_range, context_scale = resolve_roi_plan(
+        layout, roi_sizes=args.roi_sizes, roi_scale=args.roi_scale
+    )
+
     seeds = confirmed()
     counts = [sum(seed['label'] == kind for seed in seeds) for kind in range(CLASS_COUNT)]
     print('确认', dict(zip(NAMES, counts, strict=True)))
-    images, labels, hold, slots = collect(seeds)
+    contexts, labels, hold, slots = collect(seeds, layout=layout, context_scale=context_scale)
     print('切图', len(labels), dict(zip(NAMES, np.bincount(labels, minlength=CLASS_COUNT).tolist(), strict=True)))
 
     train_labels_all = labels[~hold]
     class_size = np.bincount(train_labels_all, minlength=CLASS_COUNT)
     target = int(min(1500, class_size.min() if class_size.min() else 0))
-    train_images, train_labels = balance(images[~hold], train_labels_all, slots[~hold], target)
-    val_images, val_labels = images[hold], labels[hold]
+    train_contexts, train_labels = balance(contexts[~hold], train_labels_all, slots[~hold], target)
+    val_contexts, val_labels = contexts[hold], labels[hold]
     print(f'训练 {len(train_labels)}，验收 {len(val_labels)}')
+
+    if size_ratios:
+        sizes_text = ', '.join(f'{round(rw * layout.box_w)}×{round(rh * layout.box_h)}' for rw, rh in size_ratios)
+        print(f'多 ROI 训练模式：指定尺寸 [{sizes_text}]（±10% 微调）')
+        eval_ratios = list(size_ratios)
+    else:
+        low, high = scale_range
+        print(f'多 ROI 训练模式：基准 {layout.box_w}×{layout.box_h}，宽/高独立随机缩放 {low:.2f}×–{high:.2f}×')
+        eval_ratios = [(low, low), (1.0, 1.0), (high, high), (min(high, 1.25), max(low, 0.85))]
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print('设备', device)
@@ -281,35 +417,56 @@ def main() -> None:
     weights = torch.tensor(class_counts.sum() / np.maximum(class_counts, 1), device=device)
     criterion = nn.CrossEntropyLoss(weights)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    train_loader = DataLoader(Crops(train_images, train_labels, True), batch_size=64, shuffle=True)
-    val_loader = DataLoader(Crops(val_images, val_labels, False), batch_size=128)
+    train_loader = DataLoader(
+        Crops(
+            train_contexts,
+            train_labels,
+            True,
+            context_scale=context_scale,
+            size_ratios=size_ratios,
+            scale_range=scale_range,
+        ),
+        batch_size=64,
+        shuffle=True,
+    )
+    val_loader = DataLoader(
+        Crops(val_contexts, val_labels, False, context_scale=context_scale, eval_ratio=(1.0, 1.0)),
+        batch_size=128,
+    )
 
     best_score = -1.0
     best_state = None
-    for epoch in range(1, 21):
+    for epoch in range(1, 25):
         train_loss, train_acc = run_epoch(model, train_loader, criterion, device, optimizer)
         val_loss, val_acc = run_epoch(model, val_loader, criterion, device)
-        with torch.no_grad():
-            guessed = model(torch.from_numpy(val_images).to(device)).argmax(1).cpu().numpy()
-        score = recalls(guessed, val_labels)
-        weakest = min(score)
+        model.eval()
+        base_score = _eval_at_ratio(
+            model, val_contexts, val_labels, context_scale=context_scale, ratio=(1.0, 1.0), device=device
+        )
+        all_weakest = [
+            min(_eval_at_ratio(model, val_contexts, val_labels, context_scale=context_scale, ratio=r, device=device))
+            for r in eval_ratios
+        ]
+        score = 0.5 * min(base_score) + 0.5 * (sum(all_weakest) / len(all_weakest))
         print(
             f'第 {epoch:02d} 轮  训练 {train_acc:.3f}  验收 {val_acc:.3f}  '
-            f'空 {score[0]:.3f}  有片 {score[1]:.3f}  '
+            f'空 {base_score[0]:.3f}  有片 {base_score[1]:.3f}  '
+            f'多尺寸均最差 {sum(all_weakest) / len(all_weakest):.3f}  '
             f'损失 {train_loss:.3f}/{val_loss:.3f}'
         )
-        if weakest > best_score:
-            best_score = weakest
+        if score > best_score:
+            best_score = score
             best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
     assert best_state is not None
     model.load_state_dict(best_state)
     model.eval()
-    with torch.no_grad():
-        predicted = model(torch.from_numpy(val_images).to(device)).argmax(1).cpu().numpy()
-    final = recalls(predicted, val_labels)
-    for kind, name in enumerate(NAMES):
-        chosen = int((val_labels == kind).sum())
-        print(f'验收 {name} 召回 {final[kind]:.3f}（{chosen}）')
+    print('多 ROI 尺寸验收召回：')
+    for rw, rh in eval_ratios:
+        rec = _eval_at_ratio(
+            model, val_contexts, val_labels, context_scale=context_scale, ratio=(rw, rh), device=device
+        )
+        w_px, h_px = round(rw * layout.box_w), round(rh * layout.box_h)
+        print(f'  ROI {w_px:3d}×{h_px:<3d} ({rw:.2f}×, {rh:.2f}×) → 空 {rec[0]:.3f}  有片 {rec[1]:.3f}')
     MODEL.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
         model.cpu(),
@@ -321,7 +478,7 @@ def main() -> None:
         opset_version=17,
         dynamo=False,
     )
-    print(f'模型已写入 {MODEL}，两类里较差的召回 {best_score:.3f}')
+    print(f'模型已写入 {MODEL}，综合多尺度得分 {best_score:.3f}')
 
 
 if __name__ == '__main__':
